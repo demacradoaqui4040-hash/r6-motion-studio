@@ -58,6 +58,13 @@ export interface StudioStrings {
   camPrefix: string;
   floorLockTitle: string;
   onionSkinTitle: string;
+  compareSideLabel: string;
+  compareContourLabel: string;
+  comparePinLabel: string;
+  compareRefPrefix: string;
+  compareUnpinTitle: string;
+  compareModeTitle: string;
+  compareNoKeysHint: string;
   trailsTitle: string;
   onlyOneKey: string;
   smoothPrefix: string;
@@ -83,6 +90,13 @@ export interface StudioStrings {
   studsUnit: string;
   smartRigLabel: string;
   activateFloorLock: string;
+  smartRigOn: string;
+  smartRigOff: string;
+  smartRigToggleTitle: string;
+  smartRigTorsoHint: string;
+  editTorsoBtn: string;
+  reattachSocketsLabel: string;
+  reattachSocketsTitle: string;
   modePinFeet: string;
   modeFollow: string;
   modeFree: string;
@@ -94,6 +108,20 @@ export interface StudioStrings {
   hipPivotTitle: string;
   isolateArmsLabel: string;
   isolateArmsTitle: string;
+  torsoPartHip: string;
+  torsoPartShoulders: string;
+  torsoPartTitle: string;
+  headLookAtLabel: string;
+  headLookAtTitle: string;
+  applyLookAtClip: string;
+  pinHandLabel: string;
+  pinHandTitle: string;
+  counterBalanceLabel: string;
+  counterBalanceTitle: string;
+  staggerOverlapLabel: string;
+  comOverlayLabel: string;
+  shoulderReadoutPrefix: string;
+  lookAtTargetReadout: string;
   completeCycleLabel: string;
   altArmsHint: string;
   plantCenterFeet: string;
@@ -142,6 +170,9 @@ export interface StudioStrings {
   pasteTitle: string;
   mirrorLabel: string;
   mirrorTitle: string;
+  mirrorAll: string;
+  mirrorArms: string;
+  mirrorLegs: string;
   propNone: string;
   propBoStaff: string;
   propKatana: string;
@@ -231,6 +262,32 @@ export interface StudioStrings {
   cannotDeleteLastProject: string;
   confirmDeleteClip: string;
   confirmDeleteProject: string;
+
+  // Polish Engine, UX 2026 & Now Bar
+  polishBtn: string;
+  polishTitle: string;
+  polishAnime: string;
+  polishAnimeDesc: string;
+  polishFlow: string;
+  polishFlowDesc: string;
+  polishClean: string;
+  polishCleanDesc: string;
+  polishIntensity: string;
+  applyPolishBtn: string;
+  clipUtilitiesLabel: string;
+  advancedRigLabel: string;
+  shortcutsBtnTitle: string;
+  shortcutsModalTitle: string;
+  nowBarShoulders: string;
+  nowBarTorso: string;
+  nowBarArm: string;
+  nowBarLeg: string;
+  nowBarHead: string;
+  nowBarRoot: string;
+  nowBarLookAt: string;
+  shortcutCatTransform: string;
+  shortcutCatView: string;
+  shortcutCatTime: string;
 }
 
 const ES: StudioStrings = {
@@ -285,7 +342,14 @@ const ES: StudioStrings = {
   camTop: "Arriba",
   camPrefix: "Cámara",
   floorLockTitle: "Piso Fijo y Rig Inteligente (L): pies siguen al torso o quedan plantados",
-  onionSkinTitle: "Piel de Cebolla ±4 frames (G)",
+  onionSkinTitle: "Comparar poses (G)",
+  compareSideLabel: "Lado a lado",
+  compareContourLabel: "Contorno",
+  comparePinLabel: "Fijar",
+  compareRefPrefix: "Ref",
+  compareUnpinTitle: "Soltar referencia fijada",
+  compareModeTitle: "Cambiar modo de comparación",
+  compareNoKeysHint: "Sin keyframes adyacentes",
   trailsTitle: "Trayectorias 3D editables",
   onlyOneKey: "Solo 1 clave",
   smoothPrefix: "Suave",
@@ -310,6 +374,13 @@ const ES: StudioStrings = {
   studsUnit: "Studs",
   smartRigLabel: "Rig Inteligente",
   activateFloorLock: "Activar Piso Fijo",
+  smartRigOn: "ON",
+  smartRigOff: "OFF",
+  smartRigToggleTitle: "Activar o apagar Piso Fijo y Rig Inteligente (L)",
+  smartRigTorsoHint: "Opciones de Torso",
+  editTorsoBtn: "Ir al Torso",
+  reattachSocketsLabel: "Reacoplar",
+  reattachSocketsTitle: "Volver extremidades y cabeza a su socket R6 (pos 0,0,0)",
   modePinFeet: "Pies Fijos",
   modeFollow: "Seguir",
   modeFree: "Libre",
@@ -321,6 +392,20 @@ const ES: StudioStrings = {
   hipPivotTitle: "Rota el Torso apoyado en la cintura/pelvis sin desenganchar las piernas",
   isolateArmsLabel: "Aislar Brazos",
   isolateArmsTitle: "Mantiene los brazos fijos en el espacio al girar el Torso (también manteniendo Alt)",
+  torsoPartHip: "Cadera",
+  torsoPartShoulders: "Hombros",
+  torsoPartTitle: "Elegí controlar Cadera/Torso o solo Hombros suaves",
+  headLookAtLabel: "Mirada Fija",
+  headLookAtTitle: "Clava la vista de la cabeza en un punto 3D arrastrable",
+  applyLookAtClip: "Aplicar al Clip",
+  pinHandLabel: "Fijar Mano",
+  pinHandTitle: "Mantiene esta mano clavada en el espacio al mover Torso u Hombros",
+  counterBalanceLabel: "Contra-Balanceo",
+  counterBalanceTitle: "Al mover una pierna, acompaña brazos y hombros en contrapeso",
+  staggerOverlapLabel: "Desfasar Inercia (+1f)",
+  comOverlayLabel: "Centro de Masa",
+  shoulderReadoutPrefix: "Hombros",
+  lookAtTargetReadout: "Punto de Mirada",
   completeCycleLabel: "Completar Ciclo L↔R",
   altArmsHint: "Alt: Brazos fijos",
   plantCenterFeet: "Plantar y Centrar Pies",
@@ -369,6 +454,9 @@ const ES: StudioStrings = {
   pasteTitle: "Pegar pose (Ctrl+V)",
   mirrorLabel: "Espejar",
   mirrorTitle: "Espejar pose Izquierda ↔ Derecha",
+  mirrorAll: "Todo",
+  mirrorArms: "Brazos",
+  mirrorLegs: "Piernas",
   propNone: "Ninguno",
   propBoStaff: "Palo / Bastón",
   propKatana: "Katana",
@@ -455,6 +543,31 @@ const ES: StudioStrings = {
   cannotDeleteLastProject: "No podés borrar el último proyecto",
   confirmDeleteClip: "¿Borrar clip",
   confirmDeleteProject: "¿Borrar proyecto completo",
+
+  polishBtn: "Pulir",
+  polishTitle: "Pulir fluidez estilo anime sin deformar bloques ni romper Roblox",
+  polishAnime: "Anime Snappy",
+  polishAnimeDesc: "Contraste explosivo + micro-asentamiento, sin blur ni gelatina",
+  polishFlow: "Corrida Fluida C1",
+  polishFlowDesc: "Loop continuo sin tirón + inercia + seguro de piso Roblox",
+  polishClean: "Curvas Limpias",
+  polishCleanDesc: "Solo suaviza curvas y wraps; tus poses quedan 100% intactas",
+  polishIntensity: "Intensidad",
+  applyPolishBtn: "Aplicar Pulido",
+  clipUtilitiesLabel: "Utilidades de Ciclo e Inercia",
+  advancedRigLabel: "Ajustes finos",
+  shortcutsBtnTitle: "Guía rápida de atajos (?)",
+  shortcutsModalTitle: "Atajos y Controles Rápidos",
+  nowBarShoulders: "Hombros · Giro suave de pecho · Alt brazos fijos · Shift 0.2x",
+  nowBarTorso: "Torso · Arrastrá para mover/girar · Alt brazos fijos · Piernas quietas",
+  nowBarArm: "Brazo · Rotá en hombro · Fijar Mano clava en 3D · W offset libre",
+  nowBarLeg: "Pierna · Rotá en cadera · Contra-Balanceo acompaña brazos",
+  nowBarHead: "Cabeza · Rotá cuello · Mirada Fija clava ojos a un punto 3D",
+  nowBarRoot: "Raíz (HRP) · Desplaza el personaje entero en la arena",
+  nowBarLookAt: "Punto de Mirada · Arrastrá la cruz cian para apuntar los ojos",
+  shortcutCatTransform: "Transformación",
+  shortcutCatView: "Vista y Rig",
+  shortcutCatTime: "Tiempo",
 };
 
 const EN: StudioStrings = {
@@ -509,7 +622,14 @@ const EN: StudioStrings = {
   camTop: "Top",
   camPrefix: "Camera",
   floorLockTitle: "Floor Lock & Smart Rig (L): feet follow Torso or stay planted above Y=0",
-  onionSkinTitle: "Onion Skin ±4 frames (G)",
+  onionSkinTitle: "Compare poses (G)",
+  compareSideLabel: "Side-by-side",
+  compareContourLabel: "Contour",
+  comparePinLabel: "Pin",
+  compareRefPrefix: "Ref",
+  compareUnpinTitle: "Unpin reference frame",
+  compareModeTitle: "Switch pose compare mode",
+  compareNoKeysHint: "No adjacent keyframes",
   trailsTitle: "Editable 3D Motion Trails",
   onlyOneKey: "1 Key Only",
   smoothPrefix: "Smooth",
@@ -534,6 +654,13 @@ const EN: StudioStrings = {
   studsUnit: "Studs",
   smartRigLabel: "Smart Rig",
   activateFloorLock: "Enable Floor Lock",
+  smartRigOn: "ON",
+  smartRigOff: "OFF",
+  smartRigToggleTitle: "Toggle Floor Lock & Smart Rig (L)",
+  smartRigTorsoHint: "Torso options",
+  editTorsoBtn: "Select Torso",
+  reattachSocketsLabel: "Reattach",
+  reattachSocketsTitle: "Snap limb & head sockets back to (0,0,0)",
   modePinFeet: "Pin Feet",
   modeFollow: "Follow",
   modeFree: "Free",
@@ -545,6 +672,20 @@ const EN: StudioStrings = {
   hipPivotTitle: "Pivots Torso rotation around the waist/pelvis so hips stay grounded",
   isolateArmsLabel: "Isolate Arms",
   isolateArmsTitle: "Keeps arms steady in world space while twisting Torso (or hold Alt)",
+  torsoPartHip: "Hips",
+  torsoPartShoulders: "Shoulders",
+  torsoPartTitle: "Switch between Hips/Torso or smooth Shoulders control",
+  headLookAtLabel: "Look-At",
+  headLookAtTitle: "Lock Head gaze onto a draggable 3D world target",
+  applyLookAtClip: "Apply to Clip",
+  pinHandLabel: "Pin Hand",
+  pinHandTitle: "Anchors this hand in world space while moving Torso or Shoulders",
+  counterBalanceLabel: "Counter-Swing",
+  counterBalanceTitle: "Moving a leg swings opposite arm & shoulders automatically",
+  staggerOverlapLabel: "Overlap Inertia (+1f)",
+  comOverlayLabel: "Center of Mass",
+  shoulderReadoutPrefix: "Shoulders",
+  lookAtTargetReadout: "Look-At Target",
   completeCycleLabel: "Complete Cycle L↔R",
   altArmsHint: "Alt: Arms isolated",
   plantCenterFeet: "Plant & Center Feet",
@@ -593,6 +734,9 @@ const EN: StudioStrings = {
   pasteTitle: "Paste pose (Ctrl+V)",
   mirrorLabel: "Mirror",
   mirrorTitle: "Mirror Left ↔ Right pose",
+  mirrorAll: "All",
+  mirrorArms: "Arms",
+  mirrorLegs: "Legs",
   propNone: "None",
   propBoStaff: "Bo Staff",
   propKatana: "Katana",
@@ -679,6 +823,31 @@ const EN: StudioStrings = {
   cannotDeleteLastProject: "Cannot delete the last remaining project",
   confirmDeleteClip: "Delete clip",
   confirmDeleteProject: "Delete entire project",
+
+  polishBtn: "Polish",
+  polishTitle: "Anime fluidity polish without rubber distortion (Roblox-safe)",
+  polishAnime: "Anime Snappy",
+  polishAnimeDesc: "Explosive snap spacing + crisp micro-settle, zero blur",
+  polishFlow: "Fluid Loop C1",
+  polishFlowDesc: "Seamless C1 loop + overlap inertia + Roblox floor safety",
+  polishClean: "Clean Curves",
+  polishCleanDesc: "Smooths curves & Euler wraps only; poses stay 100% intact",
+  polishIntensity: "Intensity",
+  applyPolishBtn: "Apply Polish",
+  clipUtilitiesLabel: "Cycle & Inertia Tools",
+  advancedRigLabel: "Fine controls",
+  shortcutsBtnTitle: "Quick shortcuts guide (?)",
+  shortcutsModalTitle: "Quick Shortcuts & Controls",
+  nowBarShoulders: "Shoulders · Smooth chest twist · Alt isolate arms · Shift 0.2x",
+  nowBarTorso: "Torso · Drag to pose · Alt isolate arms · Legs stay locked",
+  nowBarArm: "Arm · Rotate shoulder · Pin Hand locks in 3D · W free offset",
+  nowBarLeg: "Leg · Rotate hip · Counter-Swing moves opposite arm",
+  nowBarHead: "Head · Rotate neck · Look-At locks gaze onto 3D target",
+  nowBarRoot: "Root (HRP) · Translates full character across the stage",
+  nowBarLookAt: "Look-At Target · Drag cyan crosshair to aim character gaze",
+  shortcutCatTransform: "Transform",
+  shortcutCatView: "View & Rig",
+  shortcutCatTime: "Timeline",
 };
 
 export const TRANSLATIONS: Record<StudioLocale, StudioStrings> = { es: ES, en: EN };

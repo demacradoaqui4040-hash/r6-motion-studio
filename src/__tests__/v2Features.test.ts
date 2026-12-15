@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  applyAutoSmartMotion,
   clipsStructurallyEqual,
   cloneTracksFast,
   computeBreakdownPose,
@@ -11,7 +10,6 @@ import {
   resolveKeyframeTangentHandles,
   sculptClipTrajectory,
   simplifyTrackToBezier,
-  solveLimbIkTarget,
 } from "../shared/kinematics.js";
 import type { Keyframe, RigClip, Vec3 } from "../shared/types.js";
 
@@ -205,12 +203,7 @@ test("simplifyTrackToBezier compresses m1v7-reference Right Arm into sparse Bezi
   assert.ok(maxErr < 4.5, `Expected simplified curve max error < 4.5°, got ${maxErr.toFixed(2)}°`);
 });
 
-test("solveLimbIkTarget aims limbs cleanly and cloneTracksFast/clipsStructurallyEqual stay accurate", () => {
-  const base = createRestPose();
-  const aimed = solveLimbIkTarget(base, "Right Arm", [1.5, 3.5, -2.2]);
-  const fk = evaluateFK(aimed);
-  assert.ok(fk["Right Arm"].tipWorld[2] < -1.0, `Expected Right Arm extended forward, z=${fk["Right Arm"].tipWorld[2]}`);
-
+test("cloneTracksFast and clipsStructurallyEqual stay accurate", () => {
   const clipA: RigClip = {
     version: 1,
     name: "eq-test",
@@ -411,32 +404,4 @@ test("pathMode straight/curved shapes 3D arcs accurately without Bezier contagio
   assert.ok(fkMidStraight[1] - fkDown[1] > 0.35, `Expected down arc Y drop > 0.35, got ${fkMidStraight[1] - fkDown[1]}`);
   assert.ok(fkRight[0] - fkMidStraight[0] > 0.35, `Expected right arc +X > 0.35, got ${fkRight[0] - fkMidStraight[0]}`);
   assert.ok(fkMidStraight[0] - fkLeft[0] > 0.35, `Expected left arc -X > 0.35, got ${fkMidStraight[0] - fkLeft[0]}`);
-
-  // 3) Automated smart timing classifier
-  const combo: RigClip = {
-    version: 1,
-    name: "smart-combo",
-    rig: "R6",
-    fps: 60,
-    durationFrames: 30,
-    loop: false,
-    markers: [{ frame: 14, label: "Strike Snap", kind: "active" }],
-    tracks: {
-      "Right Arm": [
-        { frame: 0, rotDeg: [0, 0, 0], easing: "Linear", direction: "Out" },
-        { frame: 10, rotDeg: [15, 0, 0], easing: "Linear", direction: "Out" },
-        { frame: 14, rotDeg: [110, 0, 0], easing: "Linear", direction: "Out" },
-        { frame: 24, rotDeg: [20, 0, 0], easing: "Linear", direction: "Out" },
-        { frame: 30, rotDeg: [20, 0, 0], easing: "Linear", direction: "Out" },
-      ],
-    },
-  };
-  const smart = applyAutoSmartMotion(combo, "Right Arm");
-  const k = smart.tracks["Right Arm"]!;
-  assert.equal(k[2].easing, "Quad");
-  assert.equal(k[2].direction, "In");
-  assert.equal(k[2].pathMode, "straight");
-  assert.equal(k[3].easing, "Cubic");
-  assert.equal(k[3].direction, "Out");
-  assert.equal(k[4].easing, "Linear");
 });

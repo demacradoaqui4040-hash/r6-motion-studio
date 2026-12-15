@@ -2,23 +2,32 @@ import {
   Layers,
   Lock,
   Move,
+  Pin,
   RotateCw,
   Spline,
   Unlock,
   Upload,
+  X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { evaluateClipPose, evaluateFK, unwrapEulerNear } from "../../shared/kinematics.js";
+import {
+  computeCenterOfMass,
+  evaluateClipPose,
+  evaluateFK,
+  findAdjacentClipKeyframes,
+  unwrapEulerNear,
+} from "../../shared/kinematics.js";
 import { add3, eulerXYZDegFromQuat, quatConjugate, quatMul, quatRotateVec3, sub3 } from "../../shared/math3d.js";
 import { R6_JOINTS } from "../../shared/rigSchema.js";
 import type { EvaluatedPart, JointName, Keyframe, PropConfig, PropPresetId, Quat, Vec3 } from "../../shared/types.js";
 import { formatJointLabel, getStrings } from "../state/i18n.js";
 import { isSnapshotRoute } from "../state/sessionStorage.js";
 import type { CameraPreset, StudioStore } from "../state/useStudioStore.js";
+import { ProTooltip } from "./ProTooltip.js";
 import {
   PROP_PRESET_META,
   applyPropTransform,
@@ -99,6 +108,10 @@ export function ViewportStage({ store }: { store: StudioStore }) {
   const activeTrailNodeRef = useRef<{ joint: JointName; frame: number } | null>(null);
   activeTrailNodeRef.current = activeTrailNode;
 
+  const [activeLookAtGizmo, setActiveLookAtGizmo] = useState(false);
+  const activeLookAtGizmoRef = useRef(false);
+  activeLookAtGizmoRef.current = activeLookAtGizmo;
+
   const directTrailDragRef = useRef<{
     joint: JointName;
     frame: number;
@@ -130,7 +143,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
   } | null>(null);
 
   const gizmoDragRef = useRef<{
-    kind: "fk" | "trail";
+    kind: "fk" | "trail" | "shoulders" | "lookat";
     trailNode?: { joint: JointName; frame: number };
     mode: "rotate" | "translate";
     prevRawQuat: THREE.Quaternion;
@@ -156,6 +169,28 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     transform?: TransformControls;
     pivotProxy?: THREE.Object3D;
     trailProxy?: THREE.Object3D;
+    lookAtProxy?: THREE.Object3D;
+    shoulderBar?: {
+      group: THREE.Group;
+      hitTargets: THREE.Mesh[];
+      mat: THREE.MeshBasicMaterial;
+    };
+    lookAtVisual?: {
+      group: THREE.Group;
+      hitTarget: THREE.Mesh;
+      sightLine: THREE.Line;
+    };
+    pinHandRings?: {
+      left: THREE.Mesh;
+      right: THREE.Mesh;
+    };
+    comVisual?: {
+      group: THREE.Group;
+      discMat: THREE.MeshBasicMaterial;
+      ringMat: THREE.MeshBasicMaterial;
+      plumbLine: THREE.Line;
+      lineMat: THREE.LineBasicMaterial;
+    };
     rigMeshes: Partial<Record<JointName, THREE.Mesh>>;
     materials: Partial<Record<JointName, THREE.MeshPhysicalMaterial>>;
     trailNodeMeshes: THREE.Mesh[];
@@ -167,7 +202,13 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     };
     worldPropsGroup?: THREE.Group;
     faceCanvasTexture?: THREE.CanvasTexture;
-    ghostGroups: THREE.Group[];
+    compareRigs: Array<{
+      root: THREE.Group;
+      solids: THREE.Group;
+      edges: THREE.Group;
+      ring: THREE.Mesh;
+      edgeMat: THREE.LineBasicMaterial;
+    }>;
     compareGhostGroup?: THREE.Group;
     trailGroup?: THREE.Group;
     gridMesh?: THREE.Mesh;
@@ -177,7 +218,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     rigMeshes: {},
     materials: {},
     trailNodeMeshes: [],
-    ghostGroups: [],
+    compareRigs: [],
     isDraggingGizmo: false,
     rigLoaded: false,
   });
@@ -401,13 +442,45 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     trailSharedGeos.all.add(trailSharedGeos.dot);
     sceneRefs.current.trailSharedGeos = trailSharedGeos;
 
-    // Onion skin + Compare ghost groups
-    const ghostGroups: THREE.Group[] = [];
-    for (let i = 0; i < 4; i++) {
-      const g = new THREE.Group();
-      g.visible = false;
-      scene.add(g);
-      ghostGroups.push(g);
+    // Keyframe Pose Comparator (2 shaded/contour slots: Prev/Pinned cyan, Next coral) + Version Compare ghost
+    const compareRigs: Array<{
+      root: THREE.Group;
+      solids: THREE.Group;
+      edges: THREE.Group;
+      ring: THREE.Mesh;
+      edgeMat: THREE.LineBasicMaterial;
+    }> = [];
+    for (let i = 0; i < 2; i++) {
+      const root = new THREE.Group();
+      root.visible = false;
+      const solids = new THREE.Group();
+      const edges = new THREE.Group();
+      root.add(solids);
+      root.add(edges);
+      scene.add(root);
+
+      const accent = i === 0 ? 0x38d9ff : 0xff6b74;
+      const ringGeo = new THREE.RingGeometry(1.06, 1.15, 42);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: accent,
+        transparent: true,
+        opacity: 0.36,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(i === 0 ? -3.4 : 3.4, 0.008, 0);
+      ring.visible = false;
+      scene.add(ring);
+
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: accent,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+      });
+      compareRigs.push({ root, solids, edges, ring, edgeMat });
     }
     const compareGhostGroup = new THREE.Group();
     compareGhostGroup.visible = false;
@@ -417,6 +490,120 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     scene.add(pivotProxy);
     const trailProxy = new THREE.Object3D();
     scene.add(trailProxy);
+    const lookAtProxy = new THREE.Object3D();
+    scene.add(lookAtProxy);
+
+    // Pro Rig 2-Part Shoulder Bar Handle ("Hombros" selector on upper Torso)
+    const shoulderGroup = new THREE.Group();
+    shoulderGroup.visible = false;
+    const shoulderMat = new THREE.MeshBasicMaterial({
+      color: 0x38d9ff,
+      transparent: true,
+      opacity: 0.45,
+      depthTest: false,
+    });
+    const shoulderRodGeo = new THREE.BoxGeometry(2.35, 0.065, 0.065);
+    const shoulderKnobGeo = new THREE.SphereGeometry(0.11, 14, 10);
+    const shoulderRod = new THREE.Mesh(shoulderRodGeo, shoulderMat);
+    const shoulderKnobL = new THREE.Mesh(shoulderKnobGeo, shoulderMat);
+    shoulderKnobL.position.set(-1.18, 0, 0);
+    const shoulderKnobR = new THREE.Mesh(shoulderKnobGeo, shoulderMat);
+    shoulderKnobR.position.set(1.18, 0, 0);
+    shoulderRod.renderOrder = 9;
+    shoulderKnobL.renderOrder = 9;
+    shoulderKnobR.renderOrder = 9;
+    shoulderGroup.add(shoulderRod, shoulderKnobL, shoulderKnobR);
+    scene.add(shoulderGroup);
+    const shoulderBar = {
+      group: shoulderGroup,
+      hitTargets: [shoulderRod, shoulderKnobL, shoulderKnobR],
+      mat: shoulderMat,
+    };
+
+    // Head Look-At Target Reticle + Sightline
+    const lookAtGroup = new THREE.Group();
+    lookAtGroup.visible = false;
+    const lookAtGeo = new THREE.OctahedronGeometry(0.22, 0);
+    const lookAtMat = new THREE.MeshBasicMaterial({
+      color: 0x38d9ff,
+      transparent: true,
+      opacity: 0.9,
+      depthTest: false,
+    });
+    const lookAtHitTarget = new THREE.Mesh(lookAtGeo, lookAtMat);
+    lookAtHitTarget.renderOrder = 10;
+    const sightGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 4.5, 0),
+      new THREE.Vector3(0, 4.4, -10),
+    ]);
+    const sightMat = new THREE.LineBasicMaterial({
+      color: 0x38d9ff,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false,
+    });
+    const sightLine = new THREE.Line(sightGeo, sightMat);
+    sightLine.frustumCulled = false;
+    lookAtGroup.add(lookAtHitTarget, sightLine);
+    scene.add(lookAtGroup);
+    const lookAtVisual = { group: lookAtGroup, hitTarget: lookAtHitTarget, sightLine };
+
+    // Pinned Hand Floor/Wrist Indicators
+    const pinHandGeo = new THREE.RingGeometry(0.14, 0.19, 24);
+    pinHandGeo.rotateX(-Math.PI / 2);
+    const pinHandMat = new THREE.MeshBasicMaterial({
+      color: 0x52c168,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthTest: false,
+    });
+    const pinLeftMesh = new THREE.Mesh(pinHandGeo, pinHandMat);
+    const pinRightMesh = new THREE.Mesh(pinHandGeo, pinHandMat);
+    pinLeftMesh.visible = false;
+    pinRightMesh.visible = false;
+    pinLeftMesh.renderOrder = 8;
+    pinRightMesh.renderOrder = 8;
+    scene.add(pinLeftMesh, pinRightMesh);
+    const pinHandRings = { left: pinLeftMesh, right: pinRightMesh };
+
+    // Center of Mass Floor Projection Indicator
+    const comGroup = new THREE.Group();
+    comGroup.visible = false;
+    const comDiscGeo = new THREE.CircleGeometry(0.085, 24);
+    comDiscGeo.rotateX(-Math.PI / 2);
+    const comRingGeo = new THREE.RingGeometry(0.14, 0.19, 32);
+    comRingGeo.rotateX(-Math.PI / 2);
+    const comDiscMat = new THREE.MeshBasicMaterial({
+      color: 0x52c168,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const comRingMat = new THREE.MeshBasicMaterial({
+      color: 0x52c168,
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const comDisc = new THREE.Mesh(comDiscGeo, comDiscMat);
+    const comRing = new THREE.Mesh(comRingGeo, comRingMat);
+    const comLineGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 2.5, 0),
+    ]);
+    const comLineMat = new THREE.LineBasicMaterial({
+      color: 0x52c168,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+    });
+    const comPlumbLine = new THREE.Line(comLineGeo, comLineMat);
+    comGroup.add(comDisc, comRing, comPlumbLine);
+    scene.add(comGroup);
+    const comVisual = { group: comGroup, discMat: comDiscMat, ringMat: comRingMat, plumbLine: comPlumbLine, lineMat: comLineMat };
 
     const transform = new TransformControls(camera, renderer.domElement);
     transform.setSize(0.68);
@@ -435,8 +622,13 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       transform,
       pivotProxy,
       trailProxy,
+      lookAtProxy,
+      shoulderBar,
+      lookAtVisual,
+      pinHandRings,
+      comVisual,
       worldPropsGroup,
-      ghostGroups,
+      compareRigs,
       compareGhostGroup,
       trailGroup,
       gridMesh,
@@ -451,7 +643,20 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       if (dragging) {
         dragCanceledRef.current = false;
         const trailNow = activeTrailNodeRef.current;
-        if (trailNow && st.overlays.trails) {
+        if (activeLookAtGizmoRef.current && st.headLookAtEnabled) {
+          const p = lookAtProxy;
+          gizmoDragRef.current = {
+            kind: "lookat",
+            mode: "translate",
+            prevRawQuat: p.quaternion.clone(),
+            accumQuat: p.quaternion.clone(),
+            startQuat: p.quaternion.clone(),
+            prevRawPos: p.position.clone(),
+            accumPos: p.position.clone(),
+            startPos: p.position.clone(),
+          };
+          st.beginTransaction("Move Head Look-At Target");
+        } else if (trailNow && st.overlays.trails) {
           const p = trailProxy;
           gizmoDragRef.current = {
             kind: "trail",
@@ -465,6 +670,19 @@ export function ViewportStage({ store }: { store: StudioStore }) {
             startPos: p.position.clone(),
           };
           st.beginTransaction(`Sculpt Path ${trailNow.joint} @ f${trailNow.frame}`);
+        } else if (st.selectedJoint === "Torso" && st.torsoControlPart === "shoulders") {
+          const p = pivotProxy;
+          gizmoDragRef.current = {
+            kind: "shoulders",
+            mode: "rotate",
+            prevRawQuat: p.quaternion.clone(),
+            accumQuat: p.quaternion.clone(),
+            startQuat: p.quaternion.clone(),
+            prevRawPos: p.position.clone(),
+            accumPos: p.position.clone(),
+            startPos: p.position.clone(),
+          };
+          st.beginTransaction("Twist Shoulders");
         } else {
           const p = pivotProxy;
           const startPoseJoint = st.getLatestPose()[st.selectedJoint];
@@ -499,6 +717,36 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       const dragState = gizmoDragRef.current;
       const shift = shiftHeldRef.current;
 
+      // Live Head Look-At Target Reticle Drag
+      if (dragState?.kind === "lookat") {
+        const curPos = lookAtProxy.position.clone();
+        const scale = shift ? 0.2 : 1.0;
+        const step = curPos.clone().sub(dragState.prevRawPos).multiplyScalar(scale);
+        dragState.prevRawPos.copy(curPos);
+        dragState.accumPos.add(step);
+        if (shift) lookAtProxy.position.copy(dragState.accumPos);
+        const targetVec: Vec3 = [
+          Math.round(dragState.accumPos.x * 100) / 100,
+          Math.round(dragState.accumPos.y * 100) / 100,
+          Math.round(dragState.accumPos.z * 100) / 100,
+        ];
+        st.updateHeadLookAtTarget(targetVec, true);
+        const fkLookAfter = evaluateFK(st.getLatestPose());
+        syncRigMeshesFromFK(sceneRefs.current.rigMeshes, fkLookAfter);
+        lookAtHitTarget.position.set(targetVec[0], targetVec[1], targetVec[2]);
+        const headC = fkLookAfter.Head.center;
+        const linePos = sightLine.geometry.attributes.position as THREE.BufferAttribute;
+        linePos.setXYZ(0, headC[0], headC[1], headC[2]);
+        linePos.setXYZ(1, targetVec[0], targetVec[1], targetVec[2]);
+        linePos.needsUpdate = true;
+        setDragReadout({
+          label: getStrings(st.locale).lookAtTargetReadout,
+          detail: `(${targetVec[0].toFixed(1)}, ${targetVec[1].toFixed(1)}, ${targetVec[2].toFixed(1)})`,
+          precision: shift,
+        });
+        return;
+      }
+
       // Live 3D Trajectory Node Gizmo Drag
       if (dragState?.kind === "trail" && dragState.trailNode) {
         const curPos = trailProxy.position.clone();
@@ -523,10 +771,56 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         return;
       }
 
+      const axisName = transform.axis ?? "Free";
+
+      // Live 2-Part Shoulder Bar Drag ("Hombros")
+      if (dragState?.kind === "shoulders") {
+        const curRawQuat = pivotProxy.quaternion.clone();
+        const invPrev = dragState.prevRawQuat.clone().invert();
+        const stepWorld = curRawQuat.clone().multiply(invPrev).normalize();
+        if (stepWorld.w < 0) stepWorld.set(-stepWorld.x, -stepWorld.y, -stepWorld.z, -stepWorld.w);
+        if (shift) {
+          const damped = new THREE.Quaternion();
+          damped.slerp(stepWorld, 0.2);
+          stepWorld.copy(damped).normalize();
+        }
+        dragState.prevRawQuat.copy(curRawQuat);
+        dragState.accumQuat.premultiply(stepWorld).normalize();
+        pivotProxy.quaternion.copy(dragState.accumQuat);
+
+        const deltaLocalQ = dragState.startQuat.clone().invert().multiply(dragState.accumQuat).normalize();
+        const deltaDeg = eulerXYZDegFromQuat([deltaLocalQ.x, deltaLocalQ.y, deltaLocalQ.z, deltaLocalQ.w]);
+        st.previewShoulderTwist(
+          [
+            Math.round(deltaDeg[0] * 10) / 10,
+            Math.round(deltaDeg[1] * 10) / 10,
+            Math.round(deltaDeg[2] * 10) / 10,
+          ],
+          true,
+          altHeldRef.current ? { isolateArms: true } : undefined
+        );
+        const fkAfter = evaluateFK(st.getLatestPose());
+        syncRigMeshesFromFK(sceneRefs.current.rigMeshes, fkAfter);
+        const shPos = add3(fkAfter.Torso.center, quatRotateVec3(fkAfter.Torso.rotationQuat, [0, 0.72, 0]));
+        shoulderGroup.position.set(shPos[0], shPos[1], shPos[2]);
+        shoulderGroup.quaternion.set(
+          fkAfter.Torso.rotationQuat[0],
+          fkAfter.Torso.rotationQuat[1],
+          fkAfter.Torso.rotationQuat[2],
+          fkAfter.Torso.rotationQuat[3]
+        );
+        pivotProxy.position.set(shPos[0], shPos[1], shPos[2]);
+        setDragReadout({
+          label: `${getStrings(st.locale).shoulderReadoutPrefix}${altHeldRef.current ? ` · ${getStrings(st.locale).altArmsHint}` : ""}`,
+          detail: `${axisName} (${deltaDeg[0].toFixed(1)}°, ${deltaDeg[1].toFixed(1)}°, ${deltaDeg[2].toFixed(1)}°)`,
+          precision: shift,
+        });
+        return;
+      }
+
       const joint = st.selectedJoint;
       const desc = R6_JOINTS[joint];
       const fk = evaluateFK(st.getLatestPose());
-      const axisName = transform.axis ?? "Free";
 
       if (st.gizmoMode === "translate") {
         const curRawPos = pivotProxy.position.clone();
@@ -922,12 +1216,33 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       pointerDownXY = null;
       if (moved > 4) return;
       raycaster.setFromCamera(getNdc(e.clientX, e.clientY), camera);
+      if (storeRef.current.headLookAtEnabled) {
+        const lookHits = raycaster.intersectObject(lookAtHitTarget, false);
+        if (lookHits.length > 0) {
+          setActiveTrailNode(null);
+          setActiveLookAtGizmo(true);
+          return;
+        }
+      }
+      if (storeRef.current.selectedJoint === "Torso") {
+        const shHits = raycaster.intersectObjects(shoulderBar.hitTargets, false);
+        if (shHits.length > 0) {
+          setActiveTrailNode(null);
+          setActiveLookAtGizmo(false);
+          storeRef.current.setTorsoControlPart("shoulders");
+          return;
+        }
+      }
       const meshes = Object.values(sceneRefs.current.rigMeshes).filter(Boolean) as THREE.Mesh[];
       const hits = raycaster.intersectObjects(meshes, false);
       if (hits.length > 0) {
         const hitName = hits[0].object.userData.jointName as JointName | undefined;
         if (hitName) {
           setActiveTrailNode(null);
+          setActiveLookAtGizmo(false);
+          if (hitName === "Torso" && storeRef.current.torsoControlPart === "shoulders") {
+            storeRef.current.setTorsoControlPart("torso");
+          }
           storeRef.current.setSelectedJoint(hitName);
         }
       }
@@ -977,17 +1292,31 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       sceneRefs.current.rigMeshes[cleanName] = obj;
       sceneRefs.current.materials[cleanName] = mat;
 
-      ghostGroups.forEach((g, idx) => {
-        const isPast = idx < 2;
-        const ghostMat = new THREE.MeshBasicMaterial({
-          color: isPast ? 0x0a84ff : 0xe5484d,
-          transparent: true,
-          opacity: idx % 2 === 0 ? 0.1 : 0.16,
-          depthWrite: false,
+      const sharedEdgeGeo = new THREE.EdgesGeometry(obj.geometry, 24);
+      compareRigs.forEach((slot, idx) => {
+        const isPrev = idx === 0;
+        const solidColor =
+          cleanName === "Torso"
+            ? isPrev
+              ? 0x36526b
+              : 0x6a3d47
+            : isPrev
+              ? 0x5c84a8
+              : 0x995e6a;
+        const solidMat = new THREE.MeshStandardMaterial({
+          color: solidColor,
+          roughness: 0.72,
+          metalness: 0.05,
         });
-        const gMesh = new THREE.Mesh(obj.geometry, ghostMat);
-        gMesh.userData.jointName = cleanName;
-        g.add(gMesh);
+        const solidMesh = new THREE.Mesh(obj.geometry, solidMat);
+        solidMesh.castShadow = true;
+        solidMesh.receiveShadow = true;
+        solidMesh.userData.jointName = cleanName;
+        slot.solids.add(solidMesh);
+
+        const edgeLine = new THREE.LineSegments(sharedEdgeGeo, slot.edgeMat);
+        edgeLine.userData.jointName = cleanName;
+        slot.edges.add(edgeLine);
       });
       const cmpMesh = new THREE.Mesh(
         obj.geometry,
@@ -1076,14 +1405,26 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       const prevGrid = gridMesh.visible;
       const prevTransformVis = transform.getHelper().visible;
       const prevTrailVis = trailGroup.visible;
-      const prevGhosts = ghostGroups.map((g) => g.visible);
+      const prevGhosts = compareRigs.map((c) => c.root.visible);
+      const prevRings = compareRigs.map((c) => c.ring.visible);
       const prevCompareVis = compareGhostGroup.visible;
+      const prevShoulderVis = shoulderGroup.visible;
+      const prevLookAtVis = lookAtGroup.visible;
+      const prevComVis = comGroup.visible;
+      const prevPinLVis = pinLeftMesh.visible;
+      const prevPinRVis = pinRightMesh.visible;
 
       transform.getHelper().visible = false;
       trailGroup.visible = false;
       compareGhostGroup.visible = false;
-      ghostGroups.forEach((g) => {
-        g.visible = false;
+      shoulderGroup.visible = false;
+      lookAtGroup.visible = false;
+      comGroup.visible = false;
+      pinLeftMesh.visible = false;
+      pinRightMesh.visible = false;
+      compareRigs.forEach((c) => {
+        c.root.visible = false;
+        c.ring.visible = false;
       });
       renderer.setPixelRatio(1);
       renderer.setSize(tileW, tileH, false);
@@ -1160,8 +1501,14 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       transform.getHelper().visible = prevTransformVis;
       trailGroup.visible = prevTrailVis;
       compareGhostGroup.visible = prevCompareVis;
-      ghostGroups.forEach((g, idx) => {
-        g.visible = prevGhosts[idx];
+      shoulderGroup.visible = prevShoulderVis;
+      lookAtGroup.visible = prevLookAtVis;
+      comGroup.visible = prevComVis;
+      pinLeftMesh.visible = prevPinLVis;
+      pinRightMesh.visible = prevPinRVis;
+      compareRigs.forEach((c, idx) => {
+        c.root.visible = prevGhosts[idx];
+        c.ring.visible = prevRings[idx];
       });
       return outCanvas.toDataURL("image/png");
     };
@@ -1242,6 +1589,18 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       lastTrailClipRef.current = null;
       lastTrailMetaRef.current = "";
       disposeObject3DGroup(compareGhostGroup);
+      disposeObject3DGroup(shoulderGroup);
+      disposeObject3DGroup(lookAtGroup);
+      disposeObject3DGroup(comGroup);
+      pinHandGeo.dispose();
+      pinHandMat.dispose();
+      compareRigs.forEach((c) => {
+        disposeObject3DGroup(c.root);
+        c.ring.geometry.dispose();
+        (c.ring.material as THREE.Material).dispose();
+        c.edgeMat.dispose();
+      });
+      sceneRefs.current.compareRigs = [];
       sceneRefs.current.rigMeshes = {};
       sceneRefs.current.materials = {};
       sceneRefs.current.rigLoaded = false;
@@ -1293,18 +1652,26 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       propRoots
     );
 
+    const useLookAtGizmo = Boolean(activeLookAtGizmo && store.headLookAtEnabled && refs.lookAtProxy);
     const trailNodeStillExists = Boolean(
       activeTrailNode &&
         (store.clip.tracks[activeTrailNode.joint] ?? []).some((k) => k.frame === activeTrailNode.frame)
     );
-    const useTrailGizmo = Boolean(trailNodeStillExists && store.overlays.trails && refs.trailProxy);
+    const useTrailGizmo = Boolean(!useLookAtGizmo && trailNodeStillExists && store.overlays.trails && refs.trailProxy);
     const isSelectedLocked = Boolean(store.lockedJoints[store.selectedJoint]);
     if (refs.transform && !refs.isDraggingGizmo) {
       const isSnap = isSnapshotRoute();
-      const hideFkGizmo = !useTrailGizmo && isSelectedLocked;
+      const hideFkGizmo = !useLookAtGizmo && !useTrailGizmo && isSelectedLocked;
       refs.transform.getHelper().visible = !isSnap && !hideFkGizmo;
 
-      if (useTrailGizmo && refs.trailProxy && activeTrailNode) {
+      if (useLookAtGizmo && refs.lookAtProxy) {
+        const lt = store.headLookAtTarget;
+        refs.lookAtProxy.position.set(lt[0], lt[1], lt[2]);
+        refs.lookAtProxy.quaternion.identity();
+        if (refs.transform.object !== refs.lookAtProxy) refs.transform.attach(refs.lookAtProxy);
+        refs.transform.setMode("translate");
+        refs.transform.setSpace("world");
+      } else if (useTrailGizmo && refs.trailProxy && activeTrailNode) {
         const fkNode = evaluateFK(evaluateClipPose(store.clip, activeTrailNode.frame));
         const pt =
           activeTrailNode.joint === "Torso" || activeTrailNode.joint === "HumanoidRootPart"
@@ -1320,8 +1687,12 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         const joint = store.selectedJoint;
         const desc = R6_JOINTS[joint];
         const part = fk[joint];
+        const isShouldersMode = joint === "Torso" && store.torsoControlPart === "shoulders";
         if (joint === "HumanoidRootPart") {
           refs.pivotProxy.position.set(part.center[0], part.center[1], part.center[2]);
+        } else if (isShouldersMode) {
+          const shPos = add3(part.center, quatRotateVec3(part.rotationQuat, [0, 0.72, 0]));
+          refs.pivotProxy.position.set(shPos[0], shPos[1], shPos[2]);
         } else if (joint === "Torso" && store.gizmoMode === "rotate" && store.floorLock && store.hipPivot) {
           refs.pivotProxy.position.set(part.baseWorld[0], part.baseWorld[1], part.baseWorld[2]);
         } else {
@@ -1338,26 +1709,116 @@ export function ViewportStage({ store }: { store: StudioStore }) {
           part.rotationQuat[2],
           part.rotationQuat[3]
         );
-        refs.transform.setMode(store.gizmoMode);
-        refs.transform.setSpace(store.gizmoSpace);
+        refs.transform.setMode(isShouldersMode ? "rotate" : store.gizmoMode);
+        refs.transform.setSpace(isShouldersMode ? "local" : store.gizmoSpace);
+      }
+    }
+
+    // Sync 3D Shoulder Bar, Head Look-At Reticle, Pinned Hand Rings, and Center of Mass Floor Dot
+    if (refs.shoulderBar && !refs.isDraggingGizmo) {
+      const showBar = store.selectedJoint === "Torso" && !isSnapshotRoute();
+      refs.shoulderBar.group.visible = showBar;
+      if (showBar) {
+        const shPos = add3(fk.Torso.center, quatRotateVec3(fk.Torso.rotationQuat, [0, 0.72, 0]));
+        refs.shoulderBar.group.position.set(shPos[0], shPos[1], shPos[2]);
+        refs.shoulderBar.group.quaternion.set(
+          fk.Torso.rotationQuat[0],
+          fk.Torso.rotationQuat[1],
+          fk.Torso.rotationQuat[2],
+          fk.Torso.rotationQuat[3]
+        );
+        refs.shoulderBar.mat.opacity = store.torsoControlPart === "shoulders" ? 0.92 : 0.42;
+      }
+    }
+    if (refs.lookAtVisual && !refs.isDraggingGizmo) {
+      const showLook = store.headLookAtEnabled && !isSnapshotRoute();
+      refs.lookAtVisual.group.visible = showLook;
+      if (showLook) {
+        const lt = store.headLookAtTarget;
+        const hc = fk.Head.center;
+        refs.lookAtVisual.hitTarget.position.set(lt[0], lt[1], lt[2]);
+        const posAttr = refs.lookAtVisual.sightLine.geometry.attributes.position as THREE.BufferAttribute;
+        posAttr.setXYZ(0, hc[0], hc[1], hc[2]);
+        posAttr.setXYZ(1, lt[0], lt[1], lt[2]);
+        posAttr.needsUpdate = true;
+      }
+    }
+    if (refs.pinHandRings) {
+      const lTip = fk["Left Arm"].tipWorld;
+      const rTip = fk["Right Arm"].tipWorld;
+      refs.pinHandRings.left.visible = store.pinLeftHand && !isSnapshotRoute();
+      refs.pinHandRings.right.visible = store.pinRightHand && !isSnapshotRoute();
+      refs.pinHandRings.left.position.set(lTip[0], Math.max(0.014, lTip[1]), lTip[2]);
+      refs.pinHandRings.right.position.set(rTip[0], Math.max(0.014, rTip[1]), rTip[2]);
+    }
+    if (refs.comVisual) {
+      const showCom = store.overlays.com && !isSnapshotRoute();
+      refs.comVisual.group.visible = showCom;
+      if (showCom) {
+        const rep = computeCenterOfMass(fk);
+        const colHex =
+          rep.balanceStatus === "overextended"
+            ? 0xff6b74
+            : rep.balanceStatus === "dynamic_lean"
+              ? 0xe0b454
+              : 0x52c168;
+        refs.comVisual.discMat.color.setHex(colHex);
+        refs.comVisual.ringMat.color.setHex(colHex);
+        refs.comVisual.lineMat.color.setHex(colHex);
+        refs.comVisual.group.position.set(rep.com[0], 0.012, rep.com[2]);
+        const pAttr = refs.comVisual.plumbLine.geometry.attributes.position as THREE.BufferAttribute;
+        pAttr.setXYZ(0, 0, 0, 0);
+        pAttr.setXYZ(1, 0, Math.max(0.2, rep.com[1]), 0);
+        pAttr.needsUpdate = true;
       }
     }
 
     if (refs.gridMesh) refs.gridMesh.visible = store.overlays.grid;
 
-    // Onion Skin Ghosts
-    const ghostOffsets = [-4, -2, 2, 4];
-    refs.ghostGroups.forEach((group, idx) => {
-      const gf = store.frame + ghostOffsets[idx];
-      const visible = store.overlays.ghosts && gf >= 0 && gf <= store.clip.durationFrames;
-      group.visible = visible;
-      if (!visible) return;
-      const gFk = evaluateFK(evaluateClipPose(store.clip, gf));
-      group.children.forEach((child) => {
+    // Keyframe Pose Comparator (Side-by-side shaded figures OR razor-sharp 3D Contour edges)
+    const adjCompare = findAdjacentClipKeyframes(store.clip, store.frame);
+    const compareFrames: [number | null, number | null] =
+      store.pinnedCompareFrame !== null
+        ? [Math.min(store.clip.durationFrames, store.pinnedCompareFrame), null]
+        : [adjCompare.prevFrame, adjCompare.nextFrame];
+    const compareMode = store.poseCompareMode;
+
+    refs.compareRigs.forEach((slot, idx) => {
+      const targetFrame = compareFrames[idx];
+      const visible = store.overlays.ghosts && targetFrame !== null && !isSnapshotRoute();
+      slot.root.visible = visible;
+      if (!visible || targetFrame === null) {
+        slot.ring.visible = false;
+        return;
+      }
+
+      const gFk = evaluateFK(evaluateClipPose(store.clip, targetFrame));
+      const isSide = compareMode === "side";
+      slot.solids.visible = isSide;
+      slot.edges.visible = true;
+      slot.edgeMat.opacity = isSide ? 0.24 : 0.82;
+      slot.ring.visible = isSide;
+
+      const stageOffsetX = isSide ? (idx === 0 ? -3.4 : 3.4) : 0;
+      const deltaX = isSide
+        ? stageOffsetX + (fk.HumanoidRootPart.center[0] - gFk.HumanoidRootPart.center[0])
+        : 0;
+      if (isSide) {
+        slot.ring.position.set(fk.HumanoidRootPart.center[0] + stageOffsetX, 0.008, gFk.HumanoidRootPart.center[2]);
+      }
+
+      slot.solids.children.forEach((child) => {
         const jName = child.userData.jointName as JointName;
         const p = gFk[jName];
         if (!p) return;
-        child.position.set(p.center[0], p.center[1], p.center[2]);
+        child.position.set(p.center[0] + deltaX, p.center[1], p.center[2]);
+        child.quaternion.set(p.rotationQuat[0], p.rotationQuat[1], p.rotationQuat[2], p.rotationQuat[3]);
+      });
+      slot.edges.children.forEach((child) => {
+        const jName = child.userData.jointName as JointName;
+        const p = gFk[jName];
+        if (!p) return;
+        child.position.set(p.center[0] + deltaX, p.center[1], p.center[2]);
         child.quaternion.set(p.rotationQuat[0], p.rotationQuat[1], p.rotationQuat[2], p.rotationQuat[3]);
       });
     });
@@ -1618,7 +2079,21 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     store.hiddenJoints,
     store.floorLock,
     store.hipPivot,
+    store.poseCompareMode,
+    store.pinnedCompareFrame,
+    store.torsoControlPart,
+    store.headLookAtEnabled,
+    store.headLookAtTarget,
+    store.pinLeftHand,
+    store.pinRightHand,
+    activeLookAtGizmo,
   ]);
+
+  useEffect(() => {
+    if (!store.headLookAtEnabled && activeLookAtGizmo) {
+      setActiveLookAtGizmo(false);
+    }
+  }, [store.headLookAtEnabled, activeLookAtGizmo]);
 
   // Clear stale 3D trail node selection/hover when its keyframe is deleted or trails are hidden
   useEffect(() => {
@@ -1678,6 +2153,21 @@ export function ViewportStage({ store }: { store: StudioStore }) {
 
   const isJointLocked = Boolean(store.lockedJoints[store.selectedJoint]);
   const t = getStrings(store.locale);
+  const adjacentCompare = findAdjacentClipKeyframes(store.clip, store.frame);
+  const nowBarText =
+    activeLookAtGizmo && store.headLookAtEnabled
+      ? t.nowBarLookAt
+      : store.selectedJoint === "Torso"
+        ? store.torsoControlPart === "shoulders"
+          ? t.nowBarShoulders
+          : t.nowBarTorso
+        : store.selectedJoint === "Left Arm" || store.selectedJoint === "Right Arm"
+          ? t.nowBarArm
+          : store.selectedJoint === "Left Leg" || store.selectedJoint === "Right Leg"
+            ? t.nowBarLeg
+            : store.selectedJoint === "Head"
+              ? t.nowBarHead
+              : t.nowBarRoot;
 
   return (
     <main
@@ -1717,46 +2207,49 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       {/* Top-Left Compact Liquid Glass Capsule (Transform Only — clears R6 Head) */}
       <div className="absolute top-3.5 left-3.5 flex items-center gap-2 z-10">
         <div className="pro-glass-capsule p-1 rounded-full flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTrailNode(null);
-              store.setGizmoMode("rotate");
-            }}
-            title={t.rotateTool}
-            aria-label={t.rotateTool}
-            className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
-              store.gizmoMode === "rotate" && !activeTrailNode
-                ? "bg-[#2D2F36] text-[#F2F3F5]"
-                : "text-[#6E737F] hover:text-[#F2F3F5]"
-            }`}
-          >
-            <RotateCw className="w-4 h-4" strokeWidth={1.8} />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTrailNode(null);
-              store.setGizmoMode("translate");
-            }}
-            title={t.moveTool}
-            aria-label={t.moveTool}
-            className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
-              store.gizmoMode === "translate" && !activeTrailNode
-                ? "bg-[#2D2F36] text-[#F2F3F5]"
-                : "text-[#6E737F] hover:text-[#F2F3F5]"
-            }`}
-          >
-            <Move className="w-4 h-4" strokeWidth={1.8} />
-          </button>
-          <button
-            type="button"
-            onClick={() => store.setGizmoSpace(store.gizmoSpace === "local" ? "world" : "local")}
-            title={t.spaceToggleTitle}
-            className="pro-snap h-7 px-2.5 rounded-full text-[10px] font-mono-tabular text-[#A0A4AE] hover:text-[#F2F3F5] hover:bg-white/[0.06]"
-          >
-            {store.gizmoSpace === "local" ? "LCL" : "WLD"}
-          </button>
+          <ProTooltip label={t.rotateTool.replace(/\s*\([^)]*\)/, "")} shortcut="E" align="left">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTrailNode(null);
+                store.setGizmoMode("rotate");
+              }}
+              aria-label={t.rotateTool}
+              className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
+                store.gizmoMode === "rotate" && !activeTrailNode
+                  ? "bg-[#2D2F36] text-[#F2F3F5]"
+                  : "text-[#6E737F] hover:text-[#F2F3F5]"
+              }`}
+            >
+              <RotateCw className="w-4 h-4" strokeWidth={1.8} />
+            </button>
+          </ProTooltip>
+          <ProTooltip label={t.moveTool.replace(/\s*\([^)]*\)/, "")} shortcut="W">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTrailNode(null);
+                store.setGizmoMode("translate");
+              }}
+              aria-label={t.moveTool}
+              className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
+                store.gizmoMode === "translate" && !activeTrailNode
+                  ? "bg-[#2D2F36] text-[#F2F3F5]"
+                  : "text-[#6E737F] hover:text-[#F2F3F5]"
+              }`}
+            >
+              <Move className="w-4 h-4" strokeWidth={1.8} />
+            </button>
+          </ProTooltip>
+          <ProTooltip label={t.spaceToggleTitle.replace(/\s*\([^)]*\)/, "")} shortcut="Q">
+            <button
+              type="button"
+              onClick={() => store.setGizmoSpace(store.gizmoSpace === "local" ? "world" : "local")}
+              className="pro-snap h-7 px-2.5 rounded-full text-[10px] font-mono-tabular text-[#A0A4AE] hover:text-[#F2F3F5] hover:bg-white/[0.06]"
+            >
+              {store.gizmoSpace === "local" ? "LCL" : "WLD"}
+            </button>
+          </ProTooltip>
         </div>
       </div>
 
@@ -1806,42 +2299,45 @@ export function ViewportStage({ store }: { store: StudioStore }) {
 
       {/* Top-Right Compact Liquid Glass Capsule (Fixed 3 Viewport Icons — Never Clips Under Popovers) */}
       <div className="absolute top-3.5 right-3.5 pro-glass-capsule p-1 rounded-full flex items-center gap-0.5 z-10">
-        <button
-          type="button"
-          onClick={() => store.setFloorLock((v) => !v)}
-          title={t.floorLockTitle}
-          aria-label={t.floorLockTitle}
-          className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center relative ${
-            store.floorLock ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#F2F3F5]"
-          }`}
-        >
-          {store.floorLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-          {store.floorLock && <span className="absolute bottom-1 w-1 h-1 rounded-full bg-[#52C168]" />}
-        </button>
+        <ProTooltip label={t.smartRigLabel} shortcut="L">
+          <button
+            type="button"
+            onClick={() => store.setFloorLock((v) => !v)}
+            aria-label={t.floorLockTitle}
+            className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center relative ${
+              store.floorLock ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#F2F3F5]"
+            }`}
+          >
+            {store.floorLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+            {store.floorLock && <span className="absolute bottom-1 w-1 h-1 rounded-full bg-[#52C168]" />}
+          </button>
+        </ProTooltip>
 
-        <button
-          type="button"
-          onClick={() => store.setOverlays((o) => ({ ...o, ghosts: !o.ghosts }))}
-          title={t.onionSkinTitle}
-          aria-label={t.onionSkinTitle}
-          className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
-            store.overlays.ghosts ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#F2F3F5]"
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5" />
-        </button>
+        <ProTooltip label={t.onionSkinTitle.replace(/\s*\([^)]*\)/, "")} shortcut="G">
+          <button
+            type="button"
+            onClick={() => store.setOverlays((o) => ({ ...o, ghosts: !o.ghosts }))}
+            aria-label={t.onionSkinTitle}
+            className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
+              store.overlays.ghosts ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#F2F3F5]"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+          </button>
+        </ProTooltip>
 
-        <button
-          type="button"
-          onClick={() => store.setOverlays((o) => ({ ...o, trails: !o.trails }))}
-          title={t.trailsTitle}
-          aria-label={t.trailsTitle}
-          className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
-            store.overlays.trails ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#F2F3F5]"
-          }`}
-        >
-          <Spline className="w-3.5 h-3.5" />
-        </button>
+        <ProTooltip label={t.trailsTitle} align="right">
+          <button
+            type="button"
+            onClick={() => store.setOverlays((o) => ({ ...o, trails: !o.trails }))}
+            aria-label={t.trailsTitle}
+            className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center ${
+              store.overlays.trails ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#F2F3F5]"
+            }`}
+          >
+            <Spline className="w-3.5 h-3.5" />
+          </button>
+        </ProTooltip>
       </div>
 
       {/* Contextual Trail Sculpt Pill (appears ONLY when sculpting a 3D Trail node) */}
@@ -1885,6 +2381,98 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         </div>
       )}
 
+      {/* Contextual Keyframe Pose Comparator Pill (only when Pose Compare G is ON) */}
+      {store.overlays.ghosts && !dragReadout && !activeTrailNode && !hoveredTrailInfo && !isSnapshotRoute() && (
+        <div className="pro-glass-capsule absolute top-14 lg:top-3.5 left-1/2 -translate-x-1/2 h-8 px-1.5 rounded-full flex items-center gap-1 text-[11px] whitespace-nowrap max-w-[calc(100%-24px)] z-20">
+          <div
+            title={t.compareModeTitle}
+            className="bg-[#111214]/80 p-[2px] rounded-full flex items-center gap-0.5 shrink-0"
+          >
+            {(
+              [
+                ["side", t.compareSideLabel],
+                ["contour", t.compareContourLabel],
+              ] as const
+            ).map(([modeId, modeLabel]) => (
+              <button
+                key={modeId}
+                type="button"
+                onClick={() => store.setPoseCompareMode(modeId)}
+                className={`pro-snap h-6 px-2 rounded-full text-[10px] font-medium whitespace-nowrap ${
+                  store.poseCompareMode === modeId
+                    ? "bg-[#2D2F36] text-[#F2F3F5]"
+                    : "text-[#6E737F] hover:text-[#A0A4AE]"
+                }`}
+              >
+                {modeLabel}
+              </button>
+            ))}
+          </div>
+
+          <span className="w-px h-3.5 bg-white/[0.12] shrink-0" />
+
+          {store.pinnedCompareFrame !== null ? (
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => store.setFrame(store.pinnedCompareFrame!)}
+                className="pro-snap h-6 px-2 rounded-full bg-[#38D9FF]/15 text-[#38D9FF] font-mono-tabular text-[10px] font-medium flex items-center gap-1 whitespace-nowrap"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#38D9FF]" />
+                <span>
+                  {t.compareRefPrefix} f{store.pinnedCompareFrame}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => store.setPinnedCompareFrame(null)}
+                title={t.compareUnpinTitle}
+                aria-label={t.compareUnpinTitle}
+                className="pro-snap w-5 h-5 rounded-full hover:bg-white/[0.1] text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center justify-center"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1 font-mono-tabular text-[10px] shrink-0">
+              {adjacentCompare.prevFrame !== null && (
+                <button
+                  type="button"
+                  onClick={() => store.setFrame(adjacentCompare.prevFrame!)}
+                  className="pro-snap h-6 px-1.5 rounded-full bg-[#38D9FF]/12 hover:bg-[#38D9FF]/22 text-[#7AE7FF] flex items-center gap-1 whitespace-nowrap"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#38D9FF]" />
+                  <span>← f{adjacentCompare.prevFrame}</span>
+                </button>
+              )}
+              {adjacentCompare.nextFrame !== null && (
+                <button
+                  type="button"
+                  onClick={() => store.setFrame(adjacentCompare.nextFrame!)}
+                  className="pro-snap h-6 px-1.5 rounded-full bg-[#FF6B74]/12 hover:bg-[#FF6B74]/22 text-[#FF9BA1] flex items-center gap-1 whitespace-nowrap"
+                >
+                  <span>f{adjacentCompare.nextFrame} →</span>
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#FF6B74]" />
+                </button>
+              )}
+              {adjacentCompare.prevFrame === null && adjacentCompare.nextFrame === null && (
+                <span className="px-1.5 font-sans text-[#6E737F] whitespace-nowrap">{t.compareNoKeysHint}</span>
+              )}
+              <button
+                type="button"
+                onClick={() => store.setPinnedCompareFrame(store.frame)}
+                className="pro-snap h-6 px-2 rounded-full bg-[#222328] hover:bg-[#2D2F36] text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center gap-1 font-sans whitespace-nowrap"
+              >
+                <Pin className="w-2.5 h-2.5" />
+                <span>
+                  {t.comparePinLabel} f{store.frame}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {dragReadout && (
         <div className="pro-glass-capsule absolute top-3.5 left-1/2 -translate-x-1/2 h-8 px-3.5 rounded-full flex items-center gap-2 text-[11px] font-mono-tabular pointer-events-none z-20">
           <span className="text-[#F2F3F5] font-medium">{dragReadout.label}</span>
@@ -1895,6 +2483,23 @@ export function ViewportStage({ store }: { store: StudioStore }) {
             </span>
           )}
           <span className="text-[10px] text-[#6E737F] hidden sm:inline">{t.cancelDragHint}</span>
+        </div>
+      )}
+
+      {/* Samsung One UI 7/8 Contextual "Now Bar" (Contextual Guidance Strip) */}
+      {!dragReadout && !activeTrailNode && !isSnapshotRoute() && (
+        <div
+          data-now-bar="1"
+          className="pro-glass-capsule absolute bottom-14 left-3.5 max-w-[calc(100%-28px)] h-6 px-2.5 rounded-full flex items-center gap-1.5 text-[10px] text-[#A0A4AE] pointer-events-none z-10"
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              activeLookAtGizmo || (store.selectedJoint === "Torso" && store.torsoControlPart === "shoulders")
+                ? "bg-[#38D9FF]"
+                : "bg-[#52C168]"
+            }`}
+          />
+          <span className="truncate">{nowBarText}</span>
         </div>
       )}
 

@@ -1,17 +1,23 @@
 import {
+  Activity,
   Anchor,
   ArrowDownToLine,
+  ChevronDown,
   ClipboardCopy,
   ClipboardPaste,
+  Crosshair,
   FlipHorizontal2,
   KeyRound,
+  Link2,
   Lock,
+  Pin,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { EASING_DIRECTIONS } from "../../shared/easing.js";
+import { hasDetachedLimbSockets, type MirrorScope } from "../../shared/kinematics.js";
 import type {
   ArcDirection,
   EasingDirection,
@@ -153,8 +159,12 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
   const [bdScope, setBdScope] = useState<"selected" | "all">("all");
   const [bdValue, setBdValue] = useState(50);
   const [autoScope, setAutoScope] = useState<"bone" | "clip">("bone");
+  const [mirrorScope, setMirrorScope] = useState<MirrorScope>("all");
+  const [showTorsoRigOnLimb, setShowTorsoRigOnLimb] = useState(false);
+  const [showFineRig, setShowFineRig] = useState(false);
   const bdDragging = useRef(false);
   const arcAmpDragging = useRef(false);
+  const shoulderStartRotRef = useRef<Vec3>([0, 0, 0]);
 
   const t = getStrings(store.locale);
   const joint = store.selectedJoint;
@@ -173,6 +183,11 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
   const needsManualKeyHighlight = !store.autoKey || Boolean(store.scratchPose);
 
   // R6 limbs only expose Offset XYZ when Torso/HRP, in Translate mode, or already non-zero
+  const isArm = joint === "Left Arm" || joint === "Right Arm";
+  const isLeg = joint === "Left Leg" || joint === "Right Leg";
+  const isArmOrHead = isArm || joint === "Head";
+  const isShouldersMode = joint === "Torso" && store.torsoControlPart === "shoulders";
+  const anyDetachedSockets = hasDetachedLimbSockets(store.currentPose);
   const showOffset =
     joint === "HumanoidRootPart" ||
     joint === "Torso" ||
@@ -180,12 +195,27 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
     val.pos.some((v) => Math.abs(v) > 1e-4);
 
   const previewRotAxis = (idx: 0 | 1 | 2, nextVal: number) => {
+    if (isShouldersMode) {
+      const delta: Vec3 = [0, 0, 0];
+      delta[idx] = nextVal - shoulderStartRotRef.current[idx];
+      store.previewShoulderTwist(delta, true);
+      return;
+    }
     const rot: Vec3 = [...store.getLatestPose()[joint].rotDeg];
     rot[idx] = nextVal;
     store.previewJointAtCurrentFrame(joint, { rotDeg: rot });
   };
 
   const commitRotAxis = (idx: 0 | 1 | 2, nextVal: number) => {
+    if (isShouldersMode) {
+      const cur = store.getLatestPose().Torso.rotDeg[idx];
+      const delta: Vec3 = [0, 0, 0];
+      delta[idx] = nextVal - cur;
+      store.beginTransaction(`Twist Shoulders ${["X", "Y", "Z"][idx]}`);
+      store.previewShoulderTwist(delta, false);
+      store.commitTransaction();
+      return;
+    }
     const rot: Vec3 = [...store.getLatestPose()[joint].rotDeg];
     rot[idx] = nextVal;
     store.updateJointAtCurrentFrame(joint, { rotDeg: rot }, `Rotate ${joint} ${["X", "Y", "Z"][idx]}`);
@@ -221,6 +251,8 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
 
   const bdPct = ((bdValue - -20) / (120 - -20)) * 100;
   const ampPct = ((activeArcAmount - 0.1) / (2.0 - 0.1)) * 100;
+
+  const fineModified = store.pinFeet || store.counterBalance || !store.hipPivot;
 
   return (
     <aside
@@ -285,41 +317,16 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
         </div>
       </div>
 
-      {/* Scrollable Contextual Tab Content */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-4">
+      {/* Scrollable Contextual Tab Content (2026 Focus Cards + Concentricity) */}
+      <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2.5">
         {tab === "pose" && (
           <>
-            {/* Rotation XYZ */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.rotationLabel}</h2>
-                <span className="text-[10px] font-mono-tabular text-[#6E737F]">XYZ °</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {(["X", "Y", "Z"] as const).map((axis, idx) => (
-                  <ScrubNumber
-                    key={axis}
-                    axis={axis}
-                    color={["#E05252", "#52C168", "#4B8FD4"][idx]}
-                    value={val.rotDeg[idx]}
-                    onBeginDrag={() => store.beginTransaction(`Rotate ${joint} ${axis}`)}
-                    onPreview={(n) => previewRotAxis(idx as 0 | 1 | 2, n)}
-                    onCommitDrag={() => store.commitTransaction()}
-                    onCancelDrag={() => store.cancelTransaction()}
-                    onCommitValue={(n) => commitRotAxis(idx as 0 | 1 | 2, n)}
-                  />
-                ))}
-              </div>
-            </div>
-
-            {/* Contextual Offset (Root, Torso, Translate mode, or active offset) */}
-            {showOffset && (
-              <div className="space-y-2 pt-3 border-t border-white/[0.07]">
+            {/* Focus Card 1: Transform (Rotation + Contextual Offset) */}
+            <div className="rounded-[12px] bg-[#1D1F24]/75 border border-white/[0.06] p-2.5 space-y-2.5">
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.offsetLabel}</h2>
-                  <span className="text-[10px] font-mono-tabular text-[#6E737F]">
-                    {joint === "HumanoidRootPart" ? t.anchorUnit : t.studsUnit}
-                  </span>
+                  <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.rotationLabel}</h2>
+                  <span className="text-[10px] font-mono-tabular text-[#6E737F]">XYZ °</span>
                 </div>
                 <div className="grid grid-cols-3 gap-1.5">
                   {(["X", "Y", "Z"] as const).map((axis, idx) => (
@@ -327,109 +334,377 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                       key={axis}
                       axis={axis}
                       color={["#E05252", "#52C168", "#4B8FD4"][idx]}
-                      value={val.pos[idx]}
-                      step={0.05}
-                      sensitivity={0.015}
-                      unit=""
-                      onBeginDrag={() => store.beginTransaction(`Offset ${joint} ${axis}`)}
-                      onPreview={(n) => previewPosAxis(idx as 0 | 1 | 2, n)}
+                      value={val.rotDeg[idx]}
+                      onBeginDrag={() => {
+                        shoulderStartRotRef.current = [...store.getLatestPose().Torso.rotDeg];
+                        store.beginTransaction(
+                          isShouldersMode ? `Twist Shoulders ${axis}` : `Rotate ${joint} ${axis}`
+                        );
+                      }}
+                      onPreview={(n) => previewRotAxis(idx as 0 | 1 | 2, n)}
                       onCommitDrag={() => store.commitTransaction()}
                       onCancelDrag={() => store.cancelTransaction()}
-                      onCommitValue={(n) => commitPosAxis(idx as 0 | 1 | 2, n)}
+                      onCommitValue={(n) => commitRotAxis(idx as 0 | 1 | 2, n)}
                     />
                   ))}
                 </div>
               </div>
-            )}
 
-            {/* Smart R6 Rig Modifiers */}
-            <div className="space-y-2 pt-3 border-t border-white/[0.07]">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.smartRigLabel}</h2>
-                {store.floorLock ? (
-                  <span className="text-[10px] font-mono-tabular text-[#6E737F]">
-                    {store.pinFeet ? t.modePinFeet : t.modeFollow}
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => store.setFloorLock(true)}
-                    className="px-2 py-0.5 rounded-full bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#FF8F96]"
-                  >
-                    {t.activateFloorLock}
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={!store.floorLock}
-                  onClick={() => store.setHipPivot((v) => !v)}
-                  title={t.hipPivotTitle}
-                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
-                    store.hipPivot && store.floorLock
-                      ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
-                      : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
-                  }`}
-                >
-                  <span className="truncate">{t.hipPivotLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!store.floorLock}
-                  onClick={() => store.setStabilizeHead((v) => !v)}
-                  title={t.autoHeadTitle}
-                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
-                    store.stabilizeHead && store.floorLock
-                      ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
-                      : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
-                  }`}
-                >
-                  <span className="truncate">{t.autoHeadLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!store.floorLock}
-                  onClick={() => store.setIsolateArms((v) => !v)}
-                  title={t.isolateArmsTitle}
-                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
-                    store.isolateArms && store.floorLock
-                      ? "bg-[#2D2F36] text-[#38D9FF] border border-[#38D9FF]/40"
-                      : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
-                  }`}
-                >
-                  <span className="truncate">{t.isolateArmsLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!store.floorLock}
-                  onClick={() => store.setPinFeet((v) => !v)}
-                  title={t.pinFeetTitle}
-                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35 ${
-                    store.pinFeet && store.floorLock
-                      ? "bg-[#2D2F36] text-[#FF8F96] border border-[#D93842]/40"
-                      : "bg-[#111214] text-[#A0A4AE] hover:text-[#F2F3F5]"
-                  }`}
-                >
-                  <Anchor className="w-3 h-3 shrink-0" />
-                  <span className="truncate">{t.pinFeetLabel}</span>
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={store.centerAndPlantFeetAtCurrentFrame}
-                title={t.plantCenterTitle}
-                className="pro-snap w-full h-7 px-2.5 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[11px] font-medium text-[#F2F3F5] flex items-center justify-center gap-1.5"
-              >
-                <ArrowDownToLine className="w-3.5 h-3.5 text-[#A0A4AE]" />
-                <span>{t.plantCenterFeet}</span>
-              </button>
+              {showOffset && (
+                <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.offsetLabel}</h2>
+                    <div className="flex items-center gap-1.5">
+                      {anyDetachedSockets && (
+                        <button
+                          type="button"
+                          onClick={store.reattachSocketsAtCurrentFrame}
+                          title={t.reattachSocketsTitle}
+                          className="pro-snap h-5 px-1.5 rounded-[5px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[10px] font-medium text-[#E0B454] flex items-center gap-1"
+                        >
+                          <Link2 className="w-2.5 h-2.5" />
+                          <span>{t.reattachSocketsLabel}</span>
+                        </button>
+                      )}
+                      <span className="text-[10px] font-mono-tabular text-[#6E737F]">
+                        {joint === "HumanoidRootPart" ? t.anchorUnit : t.studsUnit}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(["X", "Y", "Z"] as const).map((axis, idx) => (
+                      <ScrubNumber
+                        key={axis}
+                        axis={axis}
+                        color={["#E05252", "#52C168", "#4B8FD4"][idx]}
+                        value={val.pos[idx]}
+                        step={0.05}
+                        sensitivity={0.015}
+                        unit=""
+                        onBeginDrag={() => store.beginTransaction(`Offset ${joint} ${axis}`)}
+                        onPreview={(n) => previewPosAxis(idx as 0 | 1 | 2, n)}
+                        onCommitDrag={() => store.commitTransaction()}
+                        onCancelDrag={() => store.cancelTransaction()}
+                        onCommitValue={(n) => commitPosAxis(idx as 0 | 1 | 2, n)}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Compact Hairline Breakdowner + Lightweight Typographic Ticks */}
-            <div className="space-y-1.5 pt-3 border-t border-white/[0.07]">
+            {/* Focus Card 2: Smart R6 Rig (2-Level Progressive Disclosure) */}
+            <div className="rounded-[12px] bg-[#1D1F24]/75 border border-white/[0.06] p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.smartRigLabel}</h2>
+                  {isArmOrHead && (
+                    <button
+                      type="button"
+                      onClick={() => setShowTorsoRigOnLimb((v) => !v)}
+                      title={t.smartRigTorsoHint}
+                      className="pro-snap h-5 px-1.5 rounded-[5px] bg-[#111214] hover:bg-[#222328] text-[9px] text-[#6E737F] hover:text-[#A0A4AE] flex items-center gap-0.5"
+                    >
+                      <span>{t.smartRigTorsoHint}</span>
+                      <ChevronDown className={`w-2.5 h-2.5 transition-transform ${showTorsoRigOnLimb ? "rotate-180" : ""}`} />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => store.setFloorLock((v) => !v)}
+                  title={t.smartRigToggleTitle}
+                  aria-pressed={store.floorLock}
+                  className={`pro-snap h-5 px-2 rounded-full text-[10px] font-mono-tabular font-medium flex items-center gap-1 ${
+                    store.floorLock
+                      ? "bg-[#52C168]/15 text-[#52C168] border border-[#52C168]/30"
+                      : "bg-[#222328] text-[#6E737F] hover:text-[#A0A4AE]"
+                  }`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${store.floorLock ? "bg-[#52C168]" : "bg-[#6E737F]"}`} />
+                  <span>{store.floorLock ? t.smartRigOn : t.smartRigOff}</span>
+                </button>
+              </div>
+
+              {isArmOrHead && !showTorsoRigOnLimb ? (
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1">
+                    {isArm && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          joint === "Left Arm"
+                            ? store.setPinLeftHand((v) => !v)
+                            : store.setPinRightHand((v) => !v)
+                        }
+                        title={t.pinHandTitle}
+                        className={`pro-snap h-6 px-2 rounded-[6px] text-[10px] font-medium flex items-center gap-1 ${
+                          (joint === "Left Arm" ? store.pinLeftHand : store.pinRightHand)
+                            ? "bg-[#52C168]/18 text-[#52C168] border border-[#52C168]/40"
+                            : "bg-[#222328] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                        }`}
+                      >
+                        <Pin className="w-2.5 h-2.5" />
+                        <span>{t.pinHandLabel}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => store.setSelectedJoint("Torso")}
+                      className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                    >
+                      {t.editTorsoBtn}
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {!showOffset && anyDetachedSockets && (
+                      <button
+                        type="button"
+                        onClick={store.reattachSocketsAtCurrentFrame}
+                        title={t.reattachSocketsTitle}
+                        className="pro-snap h-6 px-2 rounded-[6px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[10px] font-medium text-[#E0B454] flex items-center gap-1"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        <span>{t.reattachSocketsLabel}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={store.centerAndPlantFeetAtCurrentFrame}
+                      title={t.plantCenterTitle}
+                      className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center gap-1"
+                    >
+                      <ArrowDownToLine className="w-3 h-3" />
+                      <span>{t.plantCenterFeet}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : isLeg && !showTorsoRigOnLimb ? (
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!store.floorLock}
+                      onClick={() => store.setCounterBalance((v) => !v)}
+                      title={t.counterBalanceTitle}
+                      className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                        store.counterBalance && store.floorLock
+                          ? "bg-[#2D2F36] text-[#52C168] border border-[#52C168]/40"
+                          : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                      }`}
+                    >
+                      <Activity className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{t.counterBalanceLabel}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!store.floorLock}
+                      onClick={() => store.setPinFeet((v) => !v)}
+                      title={t.pinFeetTitle}
+                      className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                        store.pinFeet && store.floorLock
+                          ? "bg-[#2D2F36] text-[#FF8F96] border border-[#D93842]/40"
+                          : "bg-[#111214] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                      }`}
+                    >
+                      <Anchor className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{t.pinFeetLabel}</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={store.centerAndPlantFeetAtCurrentFrame}
+                      title={t.plantCenterTitle}
+                      className="pro-snap flex-1 h-7 px-2.5 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[11px] font-medium text-[#F2F3F5] flex items-center justify-center gap-1.5"
+                    >
+                      <ArrowDownToLine className="w-3.5 h-3.5 text-[#A0A4AE]" />
+                      <span className="truncate">{t.plantCenterFeet}</span>
+                    </button>
+                    {!showOffset && anyDetachedSockets && (
+                      <button
+                        type="button"
+                        onClick={store.reattachSocketsAtCurrentFrame}
+                        title={t.reattachSocketsTitle}
+                        className="pro-snap h-7 px-2.5 rounded-[6px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[11px] font-medium text-[#E0B454] flex items-center justify-center gap-1 shrink-0"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>{t.reattachSocketsLabel}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {joint === "Torso" && (
+                    <div
+                      title={t.torsoPartTitle}
+                      className="h-7 bg-[#111214] p-[2px] rounded-[8px] grid grid-cols-2 gap-0.5"
+                    >
+                      {(
+                        [
+                          ["torso", t.torsoPartHip],
+                          ["shoulders", t.torsoPartShoulders],
+                        ] as const
+                      ).map(([partId, partLabel]) => (
+                        <button
+                          key={partId}
+                          type="button"
+                          onClick={() => store.setTorsoControlPart(partId)}
+                          className={`pro-snap rounded-[6px] text-[11px] font-medium ${
+                            store.torsoControlPart === partId
+                              ? partId === "shoulders"
+                                ? "bg-[#2D2F36] text-[#38D9FF]"
+                                : "bg-[#2D2F36] text-[#F2F3F5]"
+                              : "text-[#6E737F] hover:text-[#A0A4AE]"
+                          }`}
+                        >
+                          {partLabel}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Level 1: 3 Core Everyday Rig Toggles */}
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      disabled={!store.floorLock}
+                      onClick={() => store.setHeadLookAtEnabled((v) => !v)}
+                      title={t.headLookAtTitle}
+                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                        store.headLookAtEnabled && store.floorLock
+                          ? "bg-[#2D2F36] text-[#38D9FF] border border-[#38D9FF]/40"
+                          : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                      }`}
+                    >
+                      <Crosshair className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{t.headLookAtLabel}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!store.floorLock}
+                      onClick={() => store.setIsolateArms((v) => !v)}
+                      title={t.isolateArmsTitle}
+                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                        store.isolateArms && store.floorLock
+                          ? "bg-[#2D2F36] text-[#38D9FF] border border-[#38D9FF]/40"
+                          : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                      }`}
+                    >
+                      <span className="truncate">{t.isolateArmsLabel}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!store.floorLock}
+                      onClick={() => store.setStabilizeHead((v) => !v)}
+                      title={t.autoHeadTitle}
+                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                        store.stabilizeHead && store.floorLock
+                          ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
+                          : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                      }`}
+                    >
+                      <span className="truncate">{t.autoHeadLabel}</span>
+                    </button>
+                  </div>
+
+                  {store.headLookAtEnabled && store.floorLock && (
+                    <button
+                      type="button"
+                      onClick={store.applyHeadLookAtAcrossClip}
+                      className="pro-snap w-full h-6 px-2.5 rounded-[6px] bg-[#38D9FF]/14 hover:bg-[#38D9FF]/22 border border-[#38D9FF]/30 text-[10px] font-medium text-[#7AE7FF] flex items-center justify-center gap-1.5"
+                    >
+                      <Crosshair className="w-3 h-3" />
+                      <span>{t.applyLookAtClip}</span>
+                    </button>
+                  )}
+
+                  {/* Primary Action Row + Collapsible Level 2 Fine Controls */}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={store.centerAndPlantFeetAtCurrentFrame}
+                      title={t.plantCenterTitle}
+                      className="pro-snap flex-1 h-7 px-2.5 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[11px] font-medium text-[#F2F3F5] flex items-center justify-center gap-1.5"
+                    >
+                      <ArrowDownToLine className="w-3.5 h-3.5 text-[#A0A4AE]" />
+                      <span className="truncate">{t.plantCenterFeet}</span>
+                    </button>
+                    {!showOffset && anyDetachedSockets && (
+                      <button
+                        type="button"
+                        onClick={store.reattachSocketsAtCurrentFrame}
+                        title={t.reattachSocketsTitle}
+                        className="pro-snap h-7 px-2 rounded-[6px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[10.5px] font-medium text-[#E0B454] flex items-center justify-center gap-1 shrink-0"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        <span>{t.reattachSocketsLabel}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowFineRig((v) => !v)}
+                      aria-expanded={showFineRig}
+                      className="pro-snap h-7 px-2 rounded-[6px] bg-[#111214] hover:bg-[#222328] text-[10px] text-[#A0A4AE] flex items-center gap-1 shrink-0"
+                    >
+                      {fineModified && <span className="w-1.5 h-1.5 rounded-full bg-[#38D9FF]" />}
+                      <span>{t.advancedRigLabel}</span>
+                      <ChevronDown className={`w-3 h-3 transition-transform ${showFineRig ? "rotate-180" : ""}`} />
+                    </button>
+                  </div>
+
+                  {showFineRig && (
+                    <div className="grid grid-cols-3 gap-1 pt-1.5 border-t border-white/[0.06]">
+                      <button
+                        type="button"
+                        disabled={!store.floorLock}
+                        onClick={() => store.setHipPivot((v) => !v)}
+                        title={t.hipPivotTitle}
+                        className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center disabled:opacity-35 ${
+                          store.hipPivot && store.floorLock
+                            ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
+                            : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                        }`}
+                      >
+                        <span className="truncate">{t.hipPivotLabel}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!store.floorLock}
+                        onClick={() => store.setPinFeet((v) => !v)}
+                        title={t.pinFeetTitle}
+                        className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                          store.pinFeet && store.floorLock
+                            ? "bg-[#2D2F36] text-[#FF8F96] border border-[#D93842]/40"
+                            : "bg-[#111214] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                        }`}
+                      >
+                        <Anchor className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">{t.pinFeetLabel}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!store.floorLock}
+                        onClick={() => store.setCounterBalance((v) => !v)}
+                        title={t.counterBalanceTitle}
+                        className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                          store.counterBalance && store.floorLock
+                            ? "bg-[#2D2F36] text-[#52C168] border border-[#52C168]/40"
+                            : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                        }`}
+                      >
+                        <Activity className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">{t.counterBalanceLabel}</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Focus Card 3: Compact Breakdowner */}
+            <div className="rounded-[12px] bg-[#1D1F24]/75 border border-white/[0.06] p-2.5 space-y-1.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#F2F3F5]">
                   <SlidersHorizontal className="w-3 h-3 text-[#A0A4AE]" />
@@ -517,9 +792,31 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
               </div>
             </div>
 
-            {/* Pose Clipboard & Symmetry Strip (Scoped exclusively to Pose tab) */}
-            <div className="space-y-1.5 pt-3 border-t border-white/[0.07]">
-              <div className="text-[10px] font-medium text-[#A0A4AE]">{t.poseActionsLabel}</div>
+            {/* Focus Card 4: Pose Clipboard & Selective Symmetry */}
+            <div className="rounded-[12px] bg-[#1D1F24]/75 border border-white/[0.06] p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[10px] font-medium text-[#A0A4AE]">{t.poseActionsLabel}</span>
+                <div className="bg-[#111214] rounded-[7px] p-[2px] flex items-center gap-0.5">
+                  {(
+                    [
+                      ["all", t.mirrorAll],
+                      ["arms", t.mirrorArms],
+                      ["legs", t.mirrorLegs],
+                    ] as const
+                  ).map(([sc, lbl]) => (
+                    <button
+                      key={sc}
+                      type="button"
+                      onClick={() => setMirrorScope(sc)}
+                      className={`px-1.5 h-4 rounded-[5px] text-[9px] font-medium ${
+                        mirrorScope === sc ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
@@ -541,7 +838,7 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                 </button>
                 <button
                   type="button"
-                  onClick={store.mirrorCurrentPose}
+                  onClick={() => store.mirrorCurrentPose(mirrorScope)}
                   title={t.mirrorTitle}
                   className="pro-snap h-7 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] font-medium text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center justify-center gap-1"
                 >
@@ -569,7 +866,9 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
               <div className="bg-[#111214] p-[3px] rounded-[8px] grid grid-cols-3 gap-1">
                 {PRIMARY_EASINGS.map((st) => {
                   const active = activeEasing === st;
-                  return (
+                  const fineModified = store.pinFeet || store.counterBalance || !store.hipPivot;
+
+  return (
                     <button
                       key={st}
                       type="button"

@@ -298,7 +298,7 @@ function collectClipFrames(clip: RigClip, mode: "none" | "spline" | "nonNativeRo
       return match;
     });
     if (needsBake) {
-      const step = fineStep && fB - fA <= 24 ? 1 : 2;
+      const step = fineStep && fB - fA <= 48 ? 1 : 2;
       for (let f = fA + 1; f < fB; f += step) {
         allFramesSet.add(f);
       }
@@ -555,7 +555,7 @@ export function buildRbxanimJson(clip: RigClip): {
       const easing =
         outCurve.easing === "Constant"
           ? "Constant"
-          : outCurve.easing === "Spline" || !isExactSpan || nextFrame - frame <= 2
+          : outCurve.easing === "Spline" || outCurve.easing === "Bezier" || !isExactSpan || nextFrame - frame <= 2
             ? "Linear"
             : outCurve.easing;
       const dir = outCurve.direction;

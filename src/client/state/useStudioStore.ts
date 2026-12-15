@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { exportClipToLuau, exportClipToRbxmx, upsertClipPose } from "../../shared/exporters.js";
 import {
   type FloorConstraintAnchors,
+  type MirrorScope,
+  type PolishPreset,
+  applyHeadLookAtToClip,
+  applyOverlapStagger,
   centerAndPlantFeet,
   clipsStructurallyEqual,
   completeMirrorCycleLR,
@@ -11,11 +15,16 @@ import {
   evaluateFK,
   mirrorClipLR,
   mirrorPoseLR,
+  polishAnimeClip,
+  reattachLimbSockets,
   resolveKeyframeTangentHandles,
   sculptClipTrajectory,
   simplifyTrackToBezier,
+  solveHeadLookAt,
   solveInteractiveFloorConstraint,
   solvePlantFeet,
+  solveShoulderTwist,
+  unwrapEulerNear,
 } from "../../shared/kinematics.js";
 import { advancePlaybackFrame, resolvePlayStartFrame } from "../../shared/playback.js";
 import { R6_HIERARCHY_ORDER } from "../../shared/rigSchema.js";
@@ -45,6 +54,7 @@ import {
   type CameraSnapshot,
   type GizmoMode,
   type GizmoSpace,
+  type PoseCompareMode,
   type SkinPreset,
   type StageOverlays,
   type UndoEntry,
@@ -55,7 +65,7 @@ import {
   saveStudioSessionPatch,
 } from "./sessionStorage.js";
 
-export type { CameraSnapshot, GizmoMode, GizmoSpace, SkinPreset, StageOverlays, UndoEntry };
+export type { CameraSnapshot, GizmoMode, GizmoSpace, PoseCompareMode, SkinPreset, StageOverlays, UndoEntry };
 export type CameraPreset = "threeQuarter" | "front" | "side" | "top" | "focus";
 
 export interface ClipSummary {
@@ -116,12 +126,20 @@ export function useStudioStore() {
   const [gizmoSpace, setGizmoSpaceState] = useState<GizmoSpace>(initialSession.gizmoSpace);
   const [skin, setSkinState] = useState<SkinPreset>(initialSession.skin);
   const [overlays, setOverlaysState] = useState<StageOverlays>(initialSession.overlays);
+  const [poseCompareMode, setPoseCompareModeState] = useState<PoseCompareMode>(initialSession.poseCompareMode);
+  const [pinnedCompareFrame, setPinnedCompareFrame] = useState<number | null>(null);
   const [autoKey, setAutoKeyState] = useState<boolean>(initialSession.autoKey);
   const [floorLock, setFloorLockState] = useState<boolean>(initialSession.floorLock);
   const [pinFeet, setPinFeetState] = useState<boolean>(initialSession.pinFeet);
   const [stabilizeHead, setStabilizeHeadState] = useState<boolean>(initialSession.stabilizeHead);
   const [hipPivot, setHipPivotState] = useState<boolean>(initialSession.hipPivot);
   const [isolateArms, setIsolateArmsState] = useState<boolean>(initialSession.isolateArms);
+  const [counterBalance, setCounterBalanceState] = useState<boolean>(initialSession.counterBalance);
+  const [torsoControlPart, setTorsoControlPartState] = useState<"torso" | "shoulders">("torso");
+  const [headLookAtEnabled, setHeadLookAtEnabledState] = useState<boolean>(false);
+  const [headLookAtTarget, setHeadLookAtTargetState] = useState<Vec3>([0, 4.4, -10]);
+  const [pinLeftHand, setPinLeftHandState] = useState<boolean>(false);
+  const [pinRightHand, setPinRightHandState] = useState<boolean>(false);
   const [locale, setLocaleState] = useState<StudioLocale>(initialSession.locale);
   const [lockedJoints, setLockedJoints] = useState<Partial<Record<JointName, boolean>>>({});
   const [hiddenJoints, setHiddenJoints] = useState<Partial<Record<JointName, boolean>>>({});
@@ -172,6 +190,7 @@ export function useStudioStore() {
   const playingRef = useRef<boolean>(playing);
   const playbackSpeedRef = useRef<number>(playbackSpeed);
   const selectedJointRef = useRef<JointName>(selectedJoint);
+  const gizmoModeRef = useRef<GizmoMode>(gizmoMode);
   const scratchPoseRef = useRef(scratchPose);
   const autoKeyRef = useRef<boolean>(autoKey);
   const floorLockRef = useRef<boolean>(floorLock);
@@ -179,10 +198,16 @@ export function useStudioStore() {
   const stabilizeHeadRef = useRef<boolean>(stabilizeHead);
   const hipPivotRef = useRef<boolean>(hipPivot);
   const isolateArmsRef = useRef<boolean>(isolateArms);
+  const counterBalanceRef = useRef<boolean>(counterBalance);
+  const headLookAtEnabledRef = useRef<boolean>(headLookAtEnabled);
+  const headLookAtTargetRef = useRef<Vec3>(headLookAtTarget);
+  const pinLeftHandRef = useRef<boolean>(pinLeftHand);
+  const pinRightHandRef = useRef<boolean>(pinRightHand);
   const lockedJointsRef = useRef<Partial<Record<JointName, boolean>>>(lockedJoints);
   const trailFalloffRef = useRef<number>(trailFalloff);
 
   clipRef.current = clip;
+  gizmoModeRef.current = gizmoMode;
   frameRef.current = frame;
   playingRef.current = playing;
   playbackSpeedRef.current = playbackSpeed;
@@ -192,6 +217,13 @@ export function useStudioStore() {
   floorLockRef.current = floorLock;
   pinFeetRef.current = pinFeet;
   stabilizeHeadRef.current = stabilizeHead;
+  hipPivotRef.current = hipPivot;
+  isolateArmsRef.current = isolateArms;
+  counterBalanceRef.current = counterBalance;
+  headLookAtEnabledRef.current = headLookAtEnabled;
+  headLookAtTargetRef.current = headLookAtTarget;
+  pinLeftHandRef.current = pinLeftHand;
+  pinRightHandRef.current = pinRightHand;
   lockedJointsRef.current = lockedJoints;
   trailFalloffRef.current = trailFalloff;
 
@@ -302,7 +334,17 @@ export function useStudioStore() {
     (joint: JointName) => {
       selectedJointRef.current = joint;
       setSelectedJointState(joint);
-      saveStudioSessionPatch({ selectedJoint: joint });
+      if (joint !== "Torso") {
+        setTorsoControlPartState("torso");
+      }
+      const isLimbOrHead = joint !== "HumanoidRootPart" && joint !== "Torso";
+      if (isLimbOrHead && gizmoModeRef.current === "translate") {
+        gizmoModeRef.current = "rotate";
+        setGizmoModeState("rotate");
+        saveStudioSessionPatch({ selectedJoint: joint, gizmoMode: "rotate" });
+      } else {
+        saveStudioSessionPatch({ selectedJoint: joint });
+      }
       syncFocusToDaemon(clipRef.current.name, frameRef.current, joint);
     },
     [syncFocusToDaemon]
@@ -315,6 +357,7 @@ export function useStudioStore() {
   }, []);
 
   const setGizmoMode = useCallback((mode: GizmoMode) => {
+    gizmoModeRef.current = mode;
     setGizmoModeState(mode);
     saveStudioSessionPatch({ gizmoMode: mode });
   }, []);
@@ -335,6 +378,11 @@ export function useStudioStore() {
       saveStudioSessionPatch({ overlays: next });
       return next;
     });
+  }, []);
+
+  const setPoseCompareMode = useCallback((mode: PoseCompareMode) => {
+    setPoseCompareModeState(mode);
+    saveStudioSessionPatch({ poseCompareMode: mode });
   }, []);
 
   const setAutoKey = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
@@ -388,6 +436,50 @@ export function useStudioStore() {
       const next = typeof val === "function" ? val(prev) : val;
       isolateArmsRef.current = next;
       saveStudioSessionPatch({ isolateArms: next });
+      return next;
+    });
+  }, []);
+
+  const setCounterBalance = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setCounterBalanceState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      counterBalanceRef.current = next;
+      saveStudioSessionPatch({ counterBalance: next });
+      return next;
+    });
+  }, []);
+
+  const setTorsoControlPart = useCallback((part: "torso" | "shoulders") => {
+    setTorsoControlPartState(part);
+    if (part === "shoulders") {
+      selectedJointRef.current = "Torso";
+      setSelectedJointState("Torso");
+      gizmoModeRef.current = "rotate";
+      setGizmoModeState("rotate");
+      saveStudioSessionPatch({ selectedJoint: "Torso", gizmoMode: "rotate" });
+    }
+  }, []);
+
+  const setHeadLookAtEnabled = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setHeadLookAtEnabledState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      headLookAtEnabledRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const setPinLeftHand = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setPinLeftHandState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      pinLeftHandRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const setPinRightHand = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setPinRightHandState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      pinRightHandRef.current = next;
       return next;
     });
   }, []);
@@ -509,6 +601,7 @@ export function useStudioStore() {
       setClipLoaded(true);
       setScratchPose(null);
       setSelectedKeys([]);
+      setPinnedCompareFrame(null);
 
       const session = loadStudioSession();
       const targetFrame =
@@ -875,6 +968,8 @@ export function useStudioStore() {
         rightTip: [...startFk["Right Leg"].tipWorld] as Vec3,
         leftYawDeg: yawOf("Left Leg"),
         rightYawDeg: yawOf("Right Leg"),
+        leftHandTip: [...startFk["Left Arm"].tipWorld] as Vec3,
+        rightHandTip: [...startFk["Right Arm"].tipWorld] as Vec3,
       },
       startEntry: {
         clip: clipRef.current,
@@ -1063,19 +1158,22 @@ export function useStudioStore() {
           hipPivot: hipPivotRef.current,
           isolateArms: rigOpts?.isolateArms ?? isolateArmsRef.current,
           lockedJoints: lockedJointsRef.current,
+          headLookAtTarget: headLookAtEnabledRef.current ? headLookAtTargetRef.current : null,
+          pinLeftHand: pinLeftHandRef.current,
+          pinRightHand: pinRightHandRef.current,
+          counterBalance: counterBalanceRef.current,
+          autoArmClearance: true,
         });
         const touched: JointName[] = [joint];
-        if (joint === "Torso") {
-          for (const comp of ["Left Leg", "Right Leg", "Head", "Left Arm", "Right Arm"] as const) {
-            if (lockedJointsRef.current[comp]) continue;
-            const changedPos = [0, 1, 2].some(
-              (k) => Math.abs(solvedPose[comp].pos[k] - basePose[comp].pos[k]) > 1e-4
-            );
-            const changedRot = [0, 1, 2].some(
-              (k) => Math.abs(solvedPose[comp].rotDeg[k] - basePose[comp].rotDeg[k]) > 1e-3
-            );
-            if (changedPos || changedRot) touched.push(comp);
-          }
+        for (const comp of R6_HIERARCHY_ORDER) {
+          if (comp === joint || lockedJointsRef.current[comp]) continue;
+          const changedPos = [0, 1, 2].some(
+            (k) => Math.abs(solvedPose[comp].pos[k] - basePose[comp].pos[k]) > 1e-4
+          );
+          const changedRot = [0, 1, 2].some(
+            (k) => Math.abs(solvedPose[comp].rotDeg[k] - basePose[comp].rotDeg[k]) > 1e-3
+          );
+          if (changedPos || changedRot) touched.push(comp);
         }
 
         const hasTimingOrPathPatch = Boolean(
@@ -1534,11 +1632,34 @@ export function useStudioStore() {
     pushToast(`Pies centrados y plantados @ f${frameRef.current}`, "success");
   }, [commitClipChange, getLatestPose, pushToast]);
 
-  const mirrorCurrentPose = useCallback(() => {
-    const mirrored = mirrorPoseLR(getLatestPose());
+  const mirrorCurrentPose = useCallback(
+    (scope: MirrorScope = "all") => {
+      const mirrored = mirrorPoseLR(getLatestPose(), scope);
+      setScratchPose(null);
+      commitClipChange(
+        upsertClipPose(clipRef.current, frameRef.current, mirrored, "Sine", "Out"),
+        `Mirror Pose (${scope}) @ f${frameRef.current}`
+      );
+    },
+    [commitClipChange, getLatestPose]
+  );
+
+  const reattachSocketsAtCurrentFrame = useCallback(() => {
+    const poseNow = getLatestPose();
+    const fixed = reattachLimbSockets(poseNow);
+    scratchPoseRef.current = null;
     setScratchPose(null);
-    commitClipChange(upsertClipPose(clipRef.current, frameRef.current, mirrored, "Sine", "Out"), `Mirror Pose @ f${frameRef.current}`);
-  }, [commitClipChange, getLatestPose]);
+    commitClipChange(
+      upsertClipPose(clipRef.current, frameRef.current, fixed, "Sine", "Out"),
+      `Reattach Sockets @ f${frameRef.current}`
+    );
+    pushToast(
+      locale === "es"
+        ? `Extremidades reacopladas @ f${frameRef.current}`
+        : `Limb sockets reattached @ f${frameRef.current}`,
+      "success"
+    );
+  }, [commitClipChange, getLatestPose, locale, pushToast]);
 
   const mirrorWholeClip = useCallback(() => {
     setScratchPose(null);
@@ -1557,6 +1678,137 @@ export function useStudioStore() {
       "success"
     );
   }, [commitClipChange, locale, pushToast]);
+
+  const previewShoulderTwist = useCallback(
+    (deltaRotDeg: Vec3, previewOnly: boolean, rigOpts?: { isolateArms?: boolean }) => {
+      const f = frameRef.current;
+      const tx = txRef.current;
+      if (lockedJointsRef.current.Torso) return;
+      const baseClip = tx && previewOnly ? tx.startEntry.clip : clipRef.current;
+      const basePose = tx && previewOnly ? tx.startPose : getLatestPose();
+      const solvedPose = solveShoulderTwist(basePose, deltaRotDeg, tx?.anchors, {
+        floorY: 0,
+        pinFeet: pinFeetRef.current,
+        stabilizeHead: stabilizeHeadRef.current,
+        hipPivot: hipPivotRef.current,
+        isolateArms: rigOpts?.isolateArms ?? isolateArmsRef.current,
+        lockedJoints: lockedJointsRef.current,
+        headLookAtTarget: headLookAtEnabledRef.current ? headLookAtTargetRef.current : null,
+        pinLeftHand: pinLeftHandRef.current,
+        pinRightHand: pinRightHandRef.current,
+        autoArmClearance: true,
+      });
+
+      const touched: JointName[] = [];
+      for (const comp of R6_HIERARCHY_ORDER) {
+        if (comp === "HumanoidRootPart" || lockedJointsRef.current[comp]) continue;
+        const changedPos = [0, 1, 2].some(
+          (k) => Math.abs(solvedPose[comp].pos[k] - basePose[comp].pos[k]) > 1e-4
+        );
+        const changedRot = [0, 1, 2].some(
+          (k) => Math.abs(solvedPose[comp].rotDeg[k] - basePose[comp].rotDeg[k]) > 1e-3
+        );
+        if (changedPos || changedRot || comp === "Torso") touched.push(comp);
+      }
+
+      const shouldWriteClip = autoKeyRef.current || (baseClip.tracks.Torso ?? []).some((k) => k.frame === f);
+      if (!shouldWriteClip) {
+        setScratchPose((prev) => {
+          const next = { ...(tx && previewOnly ? tx.startScratch ?? {} : prev ?? {}) };
+          for (const j of touched) {
+            next[j] = { pos: [...solvedPose[j].pos], rotDeg: [...solvedPose[j].rotDeg] };
+          }
+          scratchPoseRef.current = next;
+          return next;
+        });
+        return;
+      }
+
+      let nextClip = baseClip;
+      for (const j of touched) {
+        nextClip = mutateJointPatch(nextClip, j, f, {
+          pos: [...solvedPose[j].pos],
+          rotDeg: [...solvedPose[j].rotDeg],
+        });
+      }
+      if (previewOnly || tx) previewClip(nextClip);
+      else commitClipChange(nextClip, `Twist Shoulders @ f${f}`);
+    },
+    [commitClipChange, getLatestPose, mutateJointPatch, previewClip]
+  );
+
+  const updateHeadLookAtTarget = useCallback(
+    (worldTarget: Vec3, previewOnly = false) => {
+      headLookAtTargetRef.current = worldTarget;
+      setHeadLookAtTargetState(worldTarget);
+      if (!headLookAtEnabledRef.current || lockedJointsRef.current.Head) return;
+      const poseNow = getLatestPose();
+      const rot = unwrapEulerNear(solveHeadLookAt(poseNow, worldTarget), poseNow.Head.rotDeg);
+      if (previewOnly) {
+        previewJointAtCurrentFrame("Head", { rotDeg: rot });
+      } else {
+        updateJointAtCurrentFrame("Head", { rotDeg: rot }, `Look-At @ f${frameRef.current}`);
+      }
+    },
+    [getLatestPose, previewJointAtCurrentFrame, updateJointAtCurrentFrame]
+  );
+
+  const applyHeadLookAtAcrossClip = useCallback(() => {
+    if (!clipRef.current.name) return;
+    scratchPoseRef.current = null;
+    setScratchPose(null);
+    commitClipChange(applyHeadLookAtToClip(clipRef.current, headLookAtTargetRef.current), "Apply Head Look-At to Clip");
+    pushToast(
+      locale === "es" ? "Mirada fija aplicada a todo el clip" : "Head Look-At applied across clip",
+      "success"
+    );
+  }, [commitClipChange, locale, pushToast]);
+
+  const applyOverlapInertia = useCallback(
+    (lagFrames = 1) => {
+      if (!clipRef.current.name) return;
+      scratchPoseRef.current = null;
+      setScratchPose(null);
+      commitClipChange(applyOverlapStagger(clipRef.current, lagFrames), `Overlap Inertia (+${lagFrames}f)`);
+      pushToast(
+        locale === "es"
+          ? `Inercia aplicada: Cabeza y Brazos +${lagFrames}f`
+          : `Overlap inertia applied: Head & Arms +${lagFrames}f`,
+        "success"
+      );
+    },
+    [commitClipChange, locale, pushToast]
+  );
+
+  const polishCurrentClip = useCallback(
+    (preset: PolishPreset, intensity = 0.75) => {
+      if (!clipRef.current.name) return;
+      scratchPoseRef.current = null;
+      setScratchPose(null);
+      const next = polishAnimeClip(clipRef.current, {
+        preset,
+        intensity,
+        headLookAtTarget: headLookAtEnabledRef.current ? headLookAtTargetRef.current : null,
+      });
+      const pct = Math.round(intensity * 100);
+      commitClipChange(next, `Polish (${preset} ${pct}%)`);
+      const presetText =
+        preset === "anime"
+          ? "Anime Snappy"
+          : preset === "flow"
+            ? locale === "es"
+              ? "Corrida Fluida C1"
+              : "Fluid Loop C1"
+            : locale === "es"
+              ? "Curvas Limpias"
+              : "Clean Curves";
+      pushToast(
+        locale === "es" ? `Pulido aplicado: ${presetText} (${pct}%)` : `Polished: ${presetText} (${pct}%)`,
+        "success"
+      );
+    },
+    [commitClipChange, locale, pushToast]
+  );
 
   const undo = useCallback(() => {
     const entry = undoStackRef.current.pop();
@@ -2493,6 +2745,10 @@ export function useStudioStore() {
     saveCameraSnapshot,
     overlays,
     setOverlays,
+    poseCompareMode,
+    setPoseCompareMode,
+    pinnedCompareFrame,
+    setPinnedCompareFrame,
     autoKey,
     setAutoKey,
     floorLock,
@@ -2505,6 +2761,22 @@ export function useStudioStore() {
     setHipPivot,
     isolateArms,
     setIsolateArms,
+    counterBalance,
+    setCounterBalance,
+    torsoControlPart,
+    setTorsoControlPart,
+    headLookAtEnabled,
+    setHeadLookAtEnabled,
+    headLookAtTarget,
+    updateHeadLookAtTarget,
+    applyHeadLookAtAcrossClip,
+    pinLeftHand,
+    setPinLeftHand,
+    pinRightHand,
+    setPinRightHand,
+    previewShoulderTwist,
+    applyOverlapInertia,
+    polishCurrentClip,
     locale,
     setLocale,
     lockedJoints,
@@ -2555,6 +2827,7 @@ export function useStudioStore() {
     resetJointAtCurrentFrame,
     plantFeetAtCurrentFrame,
     centerAndPlantFeetAtCurrentFrame,
+    reattachSocketsAtCurrentFrame,
     mirrorCurrentPose,
     mirrorWholeClip,
     completeMirrorCycle,

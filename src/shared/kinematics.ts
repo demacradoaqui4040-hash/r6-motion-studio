@@ -170,10 +170,23 @@ export function resolveKeyframeTangentHandles(
 ): { inHandle: BezierHandle2D; outHandle: BezierHandle2D; mode: TangentMode } {
   const n = sorted.length;
   const cur = sorted[idx];
+  const hasDuplicateLoopSeam =
+    loop &&
+    n >= 3 &&
+    Math.round(sorted[0].frame) === 0 &&
+    Math.round(sorted[n - 1].frame) === Math.round(durationFrames);
   const hasPrev = loop || idx > 0;
   const hasNext = loop || idx + 1 < n;
-  const prev = hasPrev ? sorted[(idx - 1 + n) % n] : cur;
-  const next = hasNext ? sorted[(idx + 1) % n] : cur;
+  const prev = !hasPrev
+    ? cur
+    : hasDuplicateLoopSeam && idx === 0
+      ? sorted[n - 2]
+      : sorted[(idx - 1 + n) % n];
+  const next = !hasNext
+    ? cur
+    : hasDuplicateLoopSeam && idx === n - 1
+      ? sorted[1]
+      : sorted[(idx + 1) % n];
 
   const dtPrev = hasPrev
     ? Math.max(1e-3, cur.frame >= prev.frame ? cur.frame - prev.frame : durationFrames - prev.frame + cur.frame)
@@ -882,24 +895,73 @@ export function solvePinFeet(
   return solvePlantFeet(next, mode, floorY, plantTarget);
 }
 
+export type MirrorScope = "all" | "arms" | "legs";
+
 /** Mirrors a Pose Left <-> Right cleanly while preserving anatomical yaw/roll handedness. */
-export function mirrorPoseLR(pose: PoseValues): PoseValues {
+export function mirrorPoseLR(pose: PoseValues, scope: MirrorScope = "all"): PoseValues {
   const m = clonePose(pose);
   const mirrorVec = (v: Vec3): Vec3 => [-v[0], v[1], v[2]];
   const mirrorRot = (r: Vec3): Vec3 => [r[0], -r[1], -r[2]];
 
-  m.HumanoidRootPart.pos = mirrorVec(pose.HumanoidRootPart.pos);
-  m.HumanoidRootPart.rotDeg = mirrorRot(pose.HumanoidRootPart.rotDeg);
-  m.Torso.pos = mirrorVec(pose.Torso.pos);
-  m.Torso.rotDeg = mirrorRot(pose.Torso.rotDeg);
-  m.Head.pos = mirrorVec(pose.Head.pos);
-  m.Head.rotDeg = mirrorRot(pose.Head.rotDeg);
-
-  m["Left Arm"] = { pos: mirrorVec(pose["Right Arm"].pos), rotDeg: mirrorRot(pose["Right Arm"].rotDeg) };
-  m["Right Arm"] = { pos: mirrorVec(pose["Left Arm"].pos), rotDeg: mirrorRot(pose["Left Arm"].rotDeg) };
-  m["Left Leg"] = { pos: mirrorVec(pose["Right Leg"].pos), rotDeg: mirrorRot(pose["Right Leg"].rotDeg) };
-  m["Right Leg"] = { pos: mirrorVec(pose["Left Leg"].pos), rotDeg: mirrorRot(pose["Left Leg"].rotDeg) };
+  if (scope === "all") {
+    m.HumanoidRootPart.pos = mirrorVec(pose.HumanoidRootPart.pos);
+    m.HumanoidRootPart.rotDeg = mirrorRot(pose.HumanoidRootPart.rotDeg);
+    m.Torso.pos = mirrorVec(pose.Torso.pos);
+    m.Torso.rotDeg = mirrorRot(pose.Torso.rotDeg);
+    m.Head.pos = mirrorVec(pose.Head.pos);
+    m.Head.rotDeg = mirrorRot(pose.Head.rotDeg);
+  }
+  if (scope === "all" || scope === "arms") {
+    m["Left Arm"] = { pos: mirrorVec(pose["Right Arm"].pos), rotDeg: mirrorRot(pose["Right Arm"].rotDeg) };
+    m["Right Arm"] = { pos: mirrorVec(pose["Left Arm"].pos), rotDeg: mirrorRot(pose["Left Arm"].rotDeg) };
+  }
+  if (scope === "all" || scope === "legs") {
+    m["Left Leg"] = { pos: mirrorVec(pose["Right Leg"].pos), rotDeg: mirrorRot(pose["Right Leg"].rotDeg) };
+    m["Right Leg"] = { pos: mirrorVec(pose["Left Leg"].pos), rotDeg: mirrorRot(pose["Left Leg"].rotDeg) };
+  }
   return m;
+}
+
+const SOCKETED_R6_PARTS: JointName[] = ["Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"];
+
+/** Resets drifted limb & head socket translation offsets back to [0, 0, 0] while keeping rotations. */
+export function reattachLimbSockets(pose: PoseValues): PoseValues {
+  const next = clonePose(pose);
+  for (const joint of SOCKETED_R6_PARTS) {
+    next[joint].pos = [0, 0, 0];
+  }
+  return next;
+}
+
+/** Returns true if Head, Arms, or Legs have detached non-zero socket offsets. */
+export function hasDetachedLimbSockets(pose: PoseValues, eps = 1e-3): boolean {
+  return SOCKETED_R6_PARTS.some((joint) => pose[joint].pos.some((v) => Math.abs(v) > eps));
+}
+
+/** Returns the closest keyframe strictly before and strictly after `frame` across the entire clip. */
+export function findAdjacentClipKeyframes(
+  clip: RigClip,
+  frame: number
+): { prevFrame: number | null; nextFrame: number | null } {
+  const frames = new Set<number>();
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[joint];
+    if (!kfs) continue;
+    for (const k of kfs) {
+      frames.add(Math.round(k.frame));
+    }
+  }
+  const sorted = [...frames].sort((a, b) => a - b);
+  let prevFrame: number | null = null;
+  let nextFrame: number | null = null;
+  for (const f of sorted) {
+    if (f < frame) prevFrame = f;
+    else if (f > frame) {
+      nextFrame = f;
+      break;
+    }
+  }
+  return { prevFrame, nextFrame };
 }
 
 export function mirrorClipLR(clip: RigClip): RigClip {
@@ -1287,11 +1349,75 @@ export function applyIkPoseRequest(basePose: PoseValues, req: IkPoseRequest): Po
   return next;
 }
 
+export interface CenterOfMassReport {
+  com: Vec3;
+  offsetXZ: number;
+  balanceStatus: "balanced" | "dynamic_lean" | "overextended";
+}
+
+function distToSegmentXZ(p: Vec3, a: Vec3, b: Vec3): number {
+  const abx = b[0] - a[0];
+  const abz = b[2] - a[2];
+  const apx = p[0] - a[0];
+  const apz = p[2] - a[2];
+  const abLenSq = abx * abx + abz * abz;
+  if (abLenSq < 1e-6) return Math.hypot(apx, apz);
+  const t = clampRange((apx * abx + apz * abz) / abLenSq, 0, 1);
+  return Math.hypot(p[0] - (a[0] + abx * t), p[2] - (a[2] + abz * t));
+}
+
+/** Computes mass-weighted R6 Center of Mass and floor balance status across feet support. */
+export function computeCenterOfMass(fk: Record<JointName, EvaluatedPart>): CenterOfMassReport {
+  let com: Vec3 = [0, 0, 0];
+  let totalMass = 0;
+  for (const name of R6_HIERARCHY_ORDER) {
+    const w = R6_JOINTS[name].massWeight;
+    if (w > 0) {
+      com = add3(com, scale3(fk[name].center, w));
+      totalMass += w;
+    }
+  }
+  if (totalMass > 0) com = scale3(com, 1 / totalMass);
+  const offsetXZ = roundScalar(distToSegmentXZ(com, fk["Left Leg"].tipWorld, fk["Right Leg"].tipWorld), 3);
+  let balanceStatus: CenterOfMassReport["balanceStatus"] = "balanced";
+  if (offsetXZ > 1.25) balanceStatus = "overextended";
+  else if (offsetXZ > 0.65) balanceStatus = "dynamic_lean";
+  return { com: [roundScalar(com[0], 3), roundScalar(com[1], 3), roundScalar(com[2], 3)], offsetXZ, balanceStatus };
+}
+
+/** Gently separates unlocked arms from Torso/Head when twisting causes ribcage OBB clipping. */
+export function applySoftArmClearance(
+  pose: PoseValues,
+  lockedJoints?: Partial<Record<JointName, boolean>>,
+  skipArms?: Partial<Record<"Left Arm" | "Right Arm", boolean>>
+): PoseValues {
+  const next = clonePose(pose);
+  for (let iter = 0; iter < 6; iter++) {
+    const hits = detectSelfCollisions(evaluateFK(next)).filter(
+      (h) => (h.partA === "Left Arm" || h.partA === "Right Arm") && (h.partB === "Torso" || h.partB === "Head")
+    );
+    if (hits.length === 0) break;
+    let moved = false;
+    for (const h of hits) {
+      const arm = h.partA as "Left Arm" | "Right Arm";
+      if (lockedJoints?.[arm] || skipArms?.[arm]) continue;
+      const sideSign = arm === "Left Arm" ? -1 : 1;
+      next[arm].pos[0] = roundScalar(clampRange(next[arm].pos[0] + sideSign * 0.06, -0.45, 0.45), 3);
+      next[arm].pos[2] = roundScalar(clampRange(next[arm].pos[2] - 0.025, -0.48, 0.48), 3);
+      moved = true;
+    }
+    if (!moved) break;
+  }
+  return next;
+}
+
 export interface FloorConstraintAnchors {
   leftTip?: Vec3;
   rightTip?: Vec3;
   leftYawDeg?: number;
   rightYawDeg?: number;
+  leftHandTip?: Vec3;
+  rightHandTip?: Vec3;
 }
 
 export interface SmartRigOptions {
@@ -1301,6 +1427,11 @@ export interface SmartRigOptions {
   hipPivot?: boolean;
   isolateArms?: boolean;
   lockedJoints?: Partial<Record<JointName, boolean>>;
+  headLookAtTarget?: Vec3 | null;
+  pinLeftHand?: boolean;
+  pinRightHand?: boolean;
+  autoArmClearance?: boolean;
+  counterBalance?: boolean;
 }
 
 function liftPartAboveFloor(
@@ -1334,9 +1465,36 @@ function clampLegAttachmentOffset(
   liftPartAboveFloor(next, leg, parentQuat, fk[leg].minY, floorY);
 }
 
+function applyPinnedHandsHelper(
+  next: PoseValues,
+  basePose: PoseValues,
+  anchors: FloorConstraintAnchors | undefined,
+  opts: SmartRigOptions
+): void {
+  const locked = opts.lockedJoints ?? {};
+  const fkNow = evaluateFK(next);
+  for (const arm of ["Left Arm", "Right Arm"] as const) {
+    const isPinned = arm === "Left Arm" ? Boolean(opts.pinLeftHand) : Boolean(opts.pinRightHand);
+    const anchorTip = arm === "Left Arm" ? anchors?.leftHandTip : anchors?.rightHandTip;
+    if (!isPinned || !anchorTip || locked[arm]) continue;
+    next[arm].pos = [0, 0, 0];
+    next[arm].rotDeg = unwrapEulerNear(solveLimbAim(next, arm, anchorTip, 0, [0, 1, 0]), basePose[arm].rotDeg).map(
+      (v) => roundScalar(v, 2)
+    ) as Vec3;
+    const aimedFk = evaluateFK(next)[arm];
+    const residual = sub3(anchorTip, aimedFk.tipWorld);
+    const localShift = quatRotateVec3(quatConjugate(fkNow.Torso.rotationQuat), residual);
+    next[arm].pos = [
+      roundScalar(clampRange(localShift[0], -0.42, 0.42), 3),
+      roundScalar(clampRange(localShift[1], -0.35, 0.35), 3),
+      roundScalar(clampRange(localShift[2], -0.42, 0.42), 3),
+    ];
+  }
+}
+
 /**
  * Enforces ground plane contact (`minFootY >= floorY`), smart leg-follow & standing rotation
- * counter-balance, optional Pin Feet auto-step, and optional Head horizon stabilization.
+ * counter-balance, optional Pin Feet/Hands, Head Look-At / 100% stabilization, and arm clearance.
  */
 export function solveInteractiveFloorConstraint(
   basePose: PoseValues,
@@ -1374,12 +1532,44 @@ export function solveInteractiveFloorConstraint(
     if (minFoot < floorY) {
       next.HumanoidRootPart.pos[1] = roundScalar(next.HumanoidRootPart.pos[1] + (floorY - minFoot), 3);
     }
+    if (opts.headLookAtTarget && !lockedJoints.Head) {
+      next.Head.rotDeg = unwrapEulerNear(solveHeadLookAt(next, opts.headLookAtTarget), basePose.Head.rotDeg);
+    }
+    applyPinnedHandsHelper(next, basePose, anchors, opts);
     return next;
   }
 
   if (editedJoint === "Left Leg" || editedJoint === "Right Leg") {
     const candFk = evaluateFK(next);
     liftPartAboveFloor(next, editedJoint, candFk.Torso.rotationQuat, candFk[editedJoint].minY, floorY);
+
+    if (opts.counterBalance && patch.rotDeg) {
+      const dLegX = next[editedJoint].rotDeg[0] - basePose[editedJoint].rotDeg[0];
+      if (Math.abs(dLegX) > 0.1) {
+        const oppArm = editedJoint === "Left Leg" ? "Right Arm" : "Left Arm";
+        const sameArm = editedJoint === "Left Leg" ? "Left Arm" : "Right Arm";
+        const sideSign = editedJoint === "Left Leg" ? -1 : 1;
+
+        if (!lockedJoints[oppArm] && !(oppArm === "Left Arm" ? opts.pinLeftHand : opts.pinRightHand)) {
+          next[oppArm].rotDeg[0] = roundScalar(basePose[oppArm].rotDeg[0] + dLegX * 0.55, 2);
+          next[oppArm].pos[2] = roundScalar(clampRange(basePose[oppArm].pos[2] - dLegX * 0.003, -0.35, 0.35), 3);
+        }
+        if (!lockedJoints[sameArm] && !(sameArm === "Left Arm" ? opts.pinLeftHand : opts.pinRightHand)) {
+          next[sameArm].rotDeg[0] = roundScalar(basePose[sameArm].rotDeg[0] - dLegX * 0.4, 2);
+          next[sameArm].pos[2] = roundScalar(clampRange(basePose[sameArm].pos[2] + dLegX * 0.003, -0.35, 0.35), 3);
+        }
+        if (!lockedJoints.Torso) {
+          next.Torso.rotDeg[1] = roundScalar(basePose.Torso.rotDeg[1] + sideSign * dLegX * 0.16, 2);
+        }
+        if (!lockedJoints.Head) {
+          if (opts.headLookAtTarget) {
+            next.Head.rotDeg = unwrapEulerNear(solveHeadLookAt(next, opts.headLookAtTarget), basePose.Head.rotDeg);
+          } else if (stabilizeHead) {
+            next.Head.rotDeg[1] = roundScalar(basePose.Head.rotDeg[1] - sideSign * dLegX * 0.16, 2);
+          }
+        }
+      }
+    }
     return next;
   }
 
@@ -1424,6 +1614,25 @@ export function solveInteractiveFloorConstraint(
     const deltaBend = clampRange(nowDrop * 66, 0, 52) - clampRange(baseDrop * 66, 0, 52);
     const isAirborne = candFk.Torso.center[1] > R6_REST_ROOT_Y + floorY + 0.08;
 
+    const computeLegYawDeg = (leg: "Left Leg" | "Right Leg", anchorYaw?: number): number => {
+      const f = baseFk[leg].forward;
+      return typeof anchorYaw === "number"
+        ? anchorYaw
+        : Math.hypot(f[0], f[2]) > 0.2
+          ? (Math.atan2(-f[0], -f[2]) * 180) / Math.PI
+          : 0;
+    };
+    const computeLegPitchDeg = (leg: "Left Leg" | "Right Leg", anchorYaw?: number): number => {
+      const yaw = computeLegYawDeg(leg, anchorYaw);
+      const downDir = quatRotateVec3(baseFk[leg].rotationQuat, [0, -1, 0]);
+      const localBack = quatRotateVec3(quatFromEulerXYZDeg([0, yaw, 0]), [0, 0, 1]);
+      const backwardComp = downDir[0] * localBack[0] + downDir[2] * localBack[2];
+      return (Math.atan2(backwardComp, Math.max(0.15, -downDir[1])) * 180) / Math.PI;
+    };
+    const strideScissorDeg = Math.abs(
+      computeLegPitchDeg("Left Leg", anchors?.leftYawDeg) - computeLegPitchDeg("Right Leg", anchors?.rightYawDeg)
+    );
+
     const solveLeg = (leg: "Left Leg" | "Right Leg", anchorTip?: Vec3, anchorYaw?: number) => {
       if (lockedJoints[leg]) return;
 
@@ -1462,23 +1671,25 @@ export function solveInteractiveFloorConstraint(
             ? (Math.atan2(-legBase.forward[0], -legBase.forward[2]) * 180) / Math.PI
             : 0;
 
-      // Pure Torso Rotation: decouple legs in ANY pose (standing, crouched, sprinting, airborne)
-      // so turning the chest never twists stride legs or triggers fake squat bends.
+      // Pure Torso Rotation: keep BOTH legs 100% motionless in world space (center, tip, and orientation)
+      // across Yaw/Pitch/Roll in ANY pose (standing, crouched, sprinting, airborne).
       if (pureTorsoRotation) {
         const legLocalQ = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), legBase.rotationQuat));
         next[leg].rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(legLocalQ), basePose[leg].rotDeg).map((v) =>
           roundScalar(v, 2)
         ) as Vec3;
-        next[leg].pos = [0, 0, 0];
 
-        if (pinFeet && wasGrounded) {
-          const afterRotFk = evaluateFK(next)[leg];
-          const deltaTip = sub3([goalX, afterRotFk.tipWorld[1], goalZ], afterRotFk.tipWorld);
-          const localPinShift = quatRotateVec3(quatConjugate(candFk.Torso.rotationQuat), deltaTip);
-          next[leg].pos = [roundScalar(localPinShift[0], 3), 0, roundScalar(localPinShift[2], 3)];
-          clampLegAttachmentOffset(next, leg, candFk.Torso.rotationQuat, floorY);
-          return;
-        }
+        const desiredWorldAnchor = add3(legBase.center, quatRotateVec3(legBase.rotationQuat, legDesc.p1));
+        const localAnchorInTorso = quatRotateVec3(
+          quatConjugate(candFk.Torso.rotationQuat),
+          sub3(desiredWorldAnchor, candFk.Torso.center)
+        );
+        const exactLocalPos = sub3(localAnchorInTorso, legDesc.p0);
+        next[leg].pos = [
+          roundScalar(exactLocalPos[0], 3),
+          roundScalar(exactLocalPos[1], 3),
+          roundScalar(exactLocalPos[2], 3),
+        ];
 
         const afterRotFk = evaluateFK(next)[leg];
         liftPartAboveFloor(next, leg, candFk.Torso.rotationQuat, afterRotFk.minY, floorY);
@@ -1498,12 +1709,24 @@ export function solveInteractiveFloorConstraint(
         return;
       }
 
-      // Case B: Squatting / crouching downward while grounded
+      // Case B: Squatting / crouching downward while grounded (unless legs are already in a running/lunging stride)
       if (wasGrounded && (nowDrop > 0.004 || baseDrop > 0.004)) {
         const downDir = quatRotateVec3(legBase.rotationQuat, [0, -1, 0]);
         const localBack = quatRotateVec3(quatFromEulerXYZDeg([0, legYaw, 0]), [0, 0, 1]);
         const backwardComp = downDir[0] * localBack[0] + downDir[2] * localBack[2];
         const basePitch = (Math.atan2(backwardComp, Math.max(0.15, -downDir[1])) * 180) / Math.PI;
+
+        if (strideScissorDeg > 30 || basePitch < -28) {
+          const legLocalQ = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), legBase.rotationQuat));
+          next[leg].rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(legLocalQ), basePose[leg].rotDeg).map((v) =>
+            roundScalar(v, 2)
+          ) as Vec3;
+          next[leg].pos = [0, 0, 0];
+          const afterStrideFk = evaluateFK(next)[leg];
+          liftPartAboveFloor(next, leg, candFk.Torso.rotationQuat, afterStrideFk.minY, floorY);
+          return;
+        }
+
         const targetBend = clampRange(basePitch + deltaBend, -45, 62);
 
         const spreadBlend = Math.min(1, Math.abs(targetBend) / 10);
@@ -1563,10 +1786,11 @@ export function solveInteractiveFloorConstraint(
     solveLeg("Left Leg", anchors?.leftTip, anchors?.leftYawDeg);
     solveLeg("Right Leg", anchors?.rightTip, anchors?.rightYawDeg);
 
-    // Optional Arm Isolation: keep Left/Right Arms steady in world space while twisting/leaning Torso
+    // Optional Arm Isolation: keep unlocked/unpinned Left & Right Arms steady in world space
     if (isolateArms && torsoRotChanged) {
       for (const arm of ["Left Arm", "Right Arm"] as const) {
-        if (lockedJoints[arm]) continue;
+        const isPinned = arm === "Left Arm" ? Boolean(opts.pinLeftHand) : Boolean(opts.pinRightHand);
+        if (lockedJoints[arm] || isPinned) continue;
         const armLocalQ = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), baseFk[arm].rotationQuat));
         next[arm].rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(armLocalQ), basePose[arm].rotDeg).map((v) =>
           roundScalar(v, 2)
@@ -1574,16 +1798,23 @@ export function solveInteractiveFloorConstraint(
       }
     }
 
-    // Axis-Aware Head Horizon Stabilization: resists ~85% Yaw/Roll twist and ~65% Pitch lean
-    if (stabilizeHead && torsoRotChanged && !lockedJoints.Head) {
-      const deltaTorso = quatNorm(quatMul(candFk.Torso.rotationQuat, quatConjugate(baseFk.Torso.rotationQuat)));
-      const [dPitch, dYaw, dRoll] = eulerXYZDegFromQuat(deltaTorso);
-      const partialTorso = quatFromEulerXYZDeg([dPitch * 0.35, dYaw * 0.15, dRoll * 0.15]);
-      const desiredHeadWorld = quatNorm(quatMul(partialTorso, baseFk.Head.rotationQuat));
-      const headLocal = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), desiredHeadWorld));
-      next.Head.rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(headLocal), basePose.Head.rotDeg).map((v) =>
-        roundScalar(v, 2)
-      ) as Vec3;
+    // Pinned Hands + Auto-Clearance against ribcage clipping
+    applyPinnedHandsHelper(next, basePose, anchors, opts);
+
+    // 100% Horizon Head Stabilization OR explicit 3D Look-At Gaze Target
+    if (!lockedJoints.Head) {
+      if (opts.headLookAtTarget) {
+        next.Head.rotDeg = unwrapEulerNear(solveHeadLookAt(next, opts.headLookAtTarget), basePose.Head.rotDeg);
+      } else if (stabilizeHead && torsoRotChanged) {
+        const deltaTorso = quatNorm(quatMul(candFk.Torso.rotationQuat, quatConjugate(baseFk.Torso.rotationQuat)));
+        const [dPitch] = eulerXYZDegFromQuat(deltaTorso);
+        const partialTorso = quatFromEulerXYZDeg([dPitch * 0.08, 0, 0]);
+        const desiredHeadWorld = quatNorm(quatMul(partialTorso, baseFk.Head.rotationQuat));
+        const headLocal = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), desiredHeadWorld));
+        next.Head.rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(headLocal), basePose.Head.rotDeg).map((v) =>
+          roundScalar(v, 2)
+        ) as Vec3;
+      }
     }
 
     const finalFk = evaluateFK(next);
@@ -1591,10 +1822,418 @@ export function solveInteractiveFloorConstraint(
     if (minFootAfter < floorY - 0.002) {
       next.Torso.pos[1] = roundScalar(next.Torso.pos[1] + (floorY - minFootAfter), 3);
     }
+
+    if (opts.autoArmClearance !== false) {
+      return applySoftArmClearance(next, lockedJoints, {
+        "Left Arm": Boolean(opts.pinLeftHand),
+        "Right Arm": Boolean(opts.pinRightHand),
+      });
+    }
     return next;
   }
 
   return next;
+}
+
+/**
+ * Part 1/2 Two-Part Chest/Shoulder Control ("Hombros"):
+ * Splits rotational delta organically across Left/Right Shoulder Motor6D sockets + soft ~48%
+ * Torso rotation while keeping legs 100% locked in world space, Head gaze fixed, and zero rib clipping.
+ */
+export function solveShoulderTwist(
+  basePose: PoseValues,
+  deltaRotDeg: Vec3,
+  anchors?: FloorConstraintAnchors,
+  opts: SmartRigOptions = {}
+): PoseValues {
+  const [dPitch, dYaw, dRoll] = deltaRotDeg;
+  const softTorsoRot: Vec3 = [
+    roundScalar(basePose.Torso.rotDeg[0] + dPitch * 0.45, 2),
+    roundScalar(basePose.Torso.rotDeg[1] + dYaw * 0.48, 2),
+    roundScalar(basePose.Torso.rotDeg[2] + dRoll * 0.35, 2),
+  ];
+
+  const next = solveInteractiveFloorConstraint(
+    basePose,
+    "Torso",
+    { rotDeg: softTorsoRot },
+    anchors,
+    { ...opts, hipPivot: opts.hipPivot ?? true, autoArmClearance: false }
+  );
+
+  const locked = opts.lockedJoints ?? {};
+  const yawRad = (clampRange(dYaw, -75, 75) * Math.PI) / 180;
+  const rollRad = (clampRange(dRoll, -45, 45) * Math.PI) / 180;
+  const pitchRad = (clampRange(dPitch, -45, 45) * Math.PI) / 180;
+
+  const dzYaw = Math.sin(yawRad) * 0.42;
+  const dxClear = Math.abs(Math.sin(yawRad)) * 0.08;
+  const dyShrug = Math.sin(rollRad) * 0.28;
+  const dzPitch = Math.sin(pitchRad) * 0.22;
+
+  if (!locked["Left Arm"] && !opts.pinLeftHand) {
+    next["Left Arm"].pos = [
+      roundScalar(clampRange(basePose["Left Arm"].pos[0] - dxClear, -0.45, 0.45), 3),
+      roundScalar(clampRange(basePose["Left Arm"].pos[1] - dyShrug, -0.35, 0.35), 3),
+      roundScalar(clampRange(basePose["Left Arm"].pos[2] + dzYaw - dzPitch, -0.48, 0.48), 3),
+    ];
+    if (!opts.isolateArms) {
+      next["Left Arm"].rotDeg[1] = roundScalar(basePose["Left Arm"].rotDeg[1] - dYaw * 0.18, 2);
+    }
+  }
+  if (!locked["Right Arm"] && !opts.pinRightHand) {
+    next["Right Arm"].pos = [
+      roundScalar(clampRange(basePose["Right Arm"].pos[0] + dxClear, -0.45, 0.45), 3),
+      roundScalar(clampRange(basePose["Right Arm"].pos[1] + dyShrug, -0.35, 0.35), 3),
+      roundScalar(clampRange(basePose["Right Arm"].pos[2] - dzYaw - dzPitch, -0.48, 0.48), 3),
+    ];
+    if (!opts.isolateArms) {
+      next["Right Arm"].rotDeg[1] = roundScalar(basePose["Right Arm"].rotDeg[1] - dYaw * 0.18, 2);
+    }
+  }
+
+  if (opts.autoArmClearance !== false) {
+    return applySoftArmClearance(next, locked, {
+      "Left Arm": Boolean(opts.pinLeftHand),
+      "Right Arm": Boolean(opts.pinRightHand),
+    });
+  }
+  return next;
+}
+
+/** Aims Head directly toward `worldTarget` across every beat of the clip seamlessly. */
+export function applyHeadLookAtToClip(clip: RigClip, worldTarget: Vec3): RigClip {
+  const frameSet = new Set<number>([0, clip.durationFrames]);
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[joint];
+    if (!kfs) continue;
+    for (const k of kfs) frameSet.add(Math.round(k.frame));
+  }
+  const frames = [...frameSet].sort((a, b) => a - b);
+  const existingByFrame = new Map<number, Keyframe>();
+  for (const k of clip.tracks.Head ?? []) existingByFrame.set(Math.round(k.frame), k);
+
+  let prevRot: Vec3 | undefined;
+  const newHeadTrack: Keyframe[] = [];
+  for (const f of frames) {
+    const pose = evaluateClipPose(clip, f);
+    let rot = solveHeadLookAt(pose, worldTarget);
+    if (prevRot) rot = unwrapEulerNear(rot, prevRot).map((v) => roundScalar(v, 2)) as Vec3;
+    prevRot = rot;
+    const prevKf = existingByFrame.get(f);
+    newHeadTrack.push({
+      frame: f,
+      ...(prevKf?.pos ? { pos: prevKf.pos } : {}),
+      rotDeg: rot,
+      easing: prevKf?.easing ?? "Sine",
+      direction: prevKf?.direction ?? "InOut",
+    });
+  }
+
+  return {
+    ...clip,
+    tracks: {
+      ...clip.tracks,
+      Head: newHeadTrack,
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/** Delays Head and Arms by `lagFrames` behind Torso/Legs for organic weight & follow-through. */
+export function applyOverlapStagger(clip: RigClip, lagFrames = 1): RigClip {
+  const lag = Math.round(lagFrames);
+  if (lag === 0 || clip.durationFrames < 2) return clip;
+  const dur = clip.durationFrames;
+  const nextTracks = cloneTracksFast(clip.tracks);
+  const targets: JointName[] = ["Head", "Left Arm", "Right Arm"];
+
+  for (const joint of targets) {
+    const src = nextTracks[joint];
+    if (!src || src.length === 0) continue;
+    const sorted = sortKeyframes(src);
+
+    if (clip.loop) {
+      const wrapped = new Map<number, Keyframe>();
+      for (const k of sorted) {
+        if (Math.round(k.frame) === dur) continue;
+        const f = ((Math.round(k.frame) + lag) % dur + dur) % dur;
+        wrapped.set(f, { ...k, frame: f });
+      }
+      const list = [...wrapped.values()].sort((a, b) => a.frame - b.frame);
+      if (list.length > 0 && !wrapped.has(0)) {
+        const srcFrame = ((-lag % dur) + dur) % dur;
+        const p0 = evaluateClipPose(clip, srcFrame)[joint];
+        wrapped.set(0, { frame: 0, rotDeg: p0.rotDeg, ...(p0.pos.some((v) => Math.abs(v) > 1e-4) ? { pos: p0.pos } : {}), easing: list[0].easing, direction: list[0].direction });
+      }
+      const zeroKf = wrapped.get(0);
+      if (zeroKf) wrapped.set(dur, { ...zeroKf, frame: dur });
+      nextTracks[joint] = [...wrapped.values()].sort((a, b) => a.frame - b.frame);
+    } else {
+      const shifted = new Map<number, Keyframe>();
+      for (const k of sorted) {
+        const fOrig = Math.round(k.frame);
+        const f = fOrig === 0 ? 0 : Math.max(0, Math.min(dur, fOrig + lag));
+        shifted.set(f, { ...k, frame: f });
+      }
+      nextTracks[joint] = [...shifted.values()].sort((a, b) => a.frame - b.frame);
+    }
+  }
+
+  return {
+    ...clip,
+    tracks: nextTracks,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export type PolishPreset = "anime" | "flow" | "clean";
+
+export interface PolishOptions {
+  preset: PolishPreset;
+  intensity?: number;
+  headLookAtTarget?: Vec3 | null;
+}
+
+/**
+ * Biomechanical Anime & C1 Flow Polish Engine (100% deterministic, <15ms, Roblox-safe):
+ * - Extreme Lock: preserves authored extreme poses & Constant hitstops (no jelly/blur)
+ * - Cyclic C1 Loop Continuity + Euler unwrap (kills dead-stop loop stutters)
+ * - Anime Snappy Velocity Contrast & clean Micro-Settle (on "anime")
+ * - Staggered Kinetic Chain + Roblox Arm-Clearance & Floor Safety ("flow" & "anime")
+ */
+export function polishAnimeClip(clip: RigClip, opts: PolishOptions): RigClip {
+  const preset = opts.preset;
+  const intensity = clampRange(opts.intensity ?? 0.75, 0.15, 1.0);
+  const dur = clip.durationFrames;
+  let nextTracks = cloneTracksFast(clip.tracks);
+
+  // Pass 1: Continuous Euler unwrapping + Extreme Lock + Cyclic C1 Bezier conversion
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const raw = nextTracks[joint];
+    if (!raw || raw.length === 0) continue;
+    const sorted = sortKeyframes(raw);
+    const cleaned: Keyframe[] = [];
+
+    for (let i = 0; i < sorted.length; i++) {
+      const k = sorted[i];
+      const prev = i > 0 ? cleaned[i - 1] : undefined;
+      const rot = prev
+        ? (unwrapEulerNear(k.rotDeg, prev.rotDeg).map((v) => roundScalar(v, 2)) as Vec3)
+        : ([roundScalar(k.rotDeg[0], 2), roundScalar(k.rotDeg[1], 2), roundScalar(k.rotDeg[2], 2)] as Vec3);
+
+      const posDelta = prev
+        ? Math.hypot(
+            (k.pos?.[0] ?? 0) - (prev.pos?.[0] ?? 0),
+            (k.pos?.[1] ?? 0) - (prev.pos?.[1] ?? 0),
+            (k.pos?.[2] ?? 0) - (prev.pos?.[2] ?? 0)
+          )
+        : 1;
+      const rotDelta = prev
+        ? Math.hypot(rot[0] - prev.rotDeg[0], rot[1] - prev.rotDeg[1], rot[2] - prev.rotDeg[2])
+        : 1;
+      const isFlatHold = Boolean(prev) && rotDelta < 0.5 && posDelta < 0.01;
+
+      if (k.easing === "Constant") {
+        cleaned.push({ ...k, rotDeg: rot });
+        continue;
+      }
+
+      const useBezier = !isFlatHold && (k.easing === "Linear" || k.easing === "Spline" || k.easing === "Sine" || k.easing === "Bezier");
+      cleaned.push({
+        ...k,
+        rotDeg: rot,
+        easing: isFlatHold ? "Linear" : useBezier ? "Bezier" : k.easing,
+        direction: k.direction ?? "Out",
+        ...(isFlatHold
+          ? { rotTangents: undefined, posTangents: undefined }
+          : useBezier
+            ? {
+                rotTangents: k.rotTangents ? k.rotTangents : { mode: "auto_clamped" },
+                posTangents: k.pos ? (k.posTangents ? k.posTangents : { mode: "auto_clamped" }) : undefined,
+              }
+            : {}),
+      });
+    }
+
+    if (clip.loop && dur > 0 && cleaned.length >= 2 && Math.round(cleaned[0].frame) === 0) {
+      const last = cleaned[cleaned.length - 1];
+      const zero = cleaned[0];
+      if (Math.round(last.frame) === dur) {
+        cleaned[cleaned.length - 1] = {
+          ...last,
+          pos: zero.pos ? [...zero.pos] : undefined,
+          rotDeg: [...zero.rotDeg],
+        };
+      }
+    }
+    nextTracks[joint] = cleaned;
+  }
+
+  // Pass 2: Anime Snappy Spacing Contrast + Clean Micro-Settle Overshoot
+  if (preset === "anime") {
+    for (const joint of R6_HIERARCHY_ORDER) {
+      const list = nextTracks[joint];
+      if (!list || list.length < 2) continue;
+
+      for (let i = 1; i < list.length; i++) {
+        const prev = list[i - 1];
+        const cur = list[i];
+        if (prev.easing === "Constant" || cur.easing === "Constant" || cur.easing !== "Bezier") continue;
+        const span = cur.frame - prev.frame;
+        if (span < 3) continue;
+
+        const dRot = [cur.rotDeg[0] - prev.rotDeg[0], cur.rotDeg[1] - prev.rotDeg[1], cur.rotDeg[2] - prev.rotDeg[2]];
+        const angMag = Math.hypot(dRot[0], dRot[1], dRot[2]);
+        const degPerFrame = angMag / span;
+        if (degPerFrame < 5.5) continue;
+
+        const prevH = [0, 1, 2].map((ax) =>
+          resolveKeyframeTangentHandles(list, i - 1, "rot", ax as 0 | 1 | 2, clip.loop, dur)
+        );
+        const curH = [0, 1, 2].map((ax) =>
+          resolveKeyframeTangentHandles(list, i, "rot", ax as 0 | 1 | 2, clip.loop, dur)
+        );
+
+        const prevOut: [BezierHandle2D, BezierHandle2D, BezierHandle2D] = [
+          { ...prevH[0].outHandle },
+          { ...prevH[1].outHandle },
+          { ...prevH[2].outHandle },
+        ];
+        const curIn: [BezierHandle2D, BezierHandle2D, BezierHandle2D] = [
+          { ...curH[0].inHandle },
+          { ...curH[1].inHandle },
+          { ...curH[2].inHandle },
+        ];
+
+        for (let ax = 0; ax < 3; ax++) {
+          if (Math.abs(dRot[ax]) < 1.0) continue;
+          prevOut[ax] = {
+            dt: roundScalar(span * (0.28 + 0.14 * intensity), 2),
+            dv: roundScalar(dRot[ax] * (0.14 - 0.06 * intensity), 2),
+          };
+          curIn[ax] = {
+            dt: -roundScalar(span * (0.28 + 0.10 * intensity), 2),
+            dv: -roundScalar(dRot[ax] * (0.10 - 0.04 * intensity), 2),
+          };
+        }
+
+        prev.rotTangents = {
+          mode: "free",
+          in: prev.rotTangents?.in ?? [prevH[0].inHandle, prevH[1].inHandle, prevH[2].inHandle],
+          out: prevOut,
+        };
+        cur.rotTangents = {
+          mode: "free",
+          in: curIn,
+          out: cur.rotTangents?.out ?? [curH[0].outHandle, curH[1].outHandle, curH[2].outHandle],
+        };
+      }
+
+      // Clean Micro-Settle Overshoot on hard stops into long holds (rotDeg only, zero socket detach)
+      const extras: Keyframe[] = [];
+      for (let i = 1; i < list.length - 1; i++) {
+        const prev = list[i - 1];
+        const cur = list[i];
+        const next = list[i + 1];
+        if (prev.easing === "Constant" || cur.easing === "Constant" || next.easing === "Constant") continue;
+        const inSpan = cur.frame - prev.frame;
+        const outSpan = next.frame - cur.frame;
+        if (inSpan < 2 || outSpan < 6) continue;
+
+        const inDelta: Vec3 = [
+          cur.rotDeg[0] - prev.rotDeg[0],
+          cur.rotDeg[1] - prev.rotDeg[1],
+          cur.rotDeg[2] - prev.rotDeg[2],
+        ];
+        const inSpeed = Math.hypot(inDelta[0], inDelta[1], inDelta[2]) / inSpan;
+        const nextMove = Math.hypot(
+          next.rotDeg[0] - cur.rotDeg[0],
+          next.rotDeg[1] - cur.rotDeg[1],
+          next.rotDeg[2] - cur.rotDeg[2]
+        );
+        if (inSpeed < 8 || nextMove >= 2) continue;
+
+        const settleFrame = Math.round(cur.frame + 2);
+        if (list.some((k) => Math.abs(k.frame - settleFrame) <= 1)) continue;
+        extras.push({
+          frame: settleFrame,
+          ...(cur.pos ? { pos: [...cur.pos] } : {}),
+          rotDeg: [
+            roundScalar(cur.rotDeg[0] + clampRange(inDelta[0] * 0.055 * intensity, -8, 8), 2),
+            roundScalar(cur.rotDeg[1] + clampRange(inDelta[1] * 0.055 * intensity, -8, 8), 2),
+            roundScalar(cur.rotDeg[2] + clampRange(inDelta[2] * 0.055 * intensity, -8, 8), 2),
+          ],
+          easing: "Bezier",
+          direction: "Out",
+          rotTangents: { mode: "auto_clamped" },
+        });
+      }
+      if (extras.length > 0) {
+        nextTracks[joint] = [...list, ...extras].sort((a, b) => a.frame - b.frame);
+      }
+    }
+  }
+
+  let workingClip: RigClip = {
+    ...clip,
+    tracks: nextTracks,
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Pass 3: Subtle staggered kinetic overlap on multi-beat clips (flow or high-intensity anime)
+  if ((preset === "flow" || (preset === "anime" && intensity >= 0.55)) && (workingClip.tracks.Torso?.length ?? 0) >= 3 && dur >= 10) {
+    workingClip = applyOverlapStagger(workingClip, 1);
+  }
+
+  // Pass 4: Roblox In-Game Safety Pass (arm clearance, Motor6D socket clamps, foot floor guard, optional Look-At)
+  if (preset === "flow" || preset === "anime") {
+    const safeTracks = cloneTracksFast(workingClip.tracks);
+    const allKeyFrames = new Set<number>();
+    for (const j of R6_HIERARCHY_ORDER) {
+      for (const k of safeTracks[j] ?? []) allKeyFrames.add(Math.round(k.frame));
+    }
+
+    for (const f of [...allKeyFrames].sort((a, b) => a - b)) {
+      let pose = evaluateClipPose({ ...workingClip, tracks: safeTracks }, f);
+      pose = applySoftArmClearance(pose);
+
+      for (const limb of SOCKETED_R6_PARTS) {
+        pose[limb].pos = [
+          roundScalar(clampRange(pose[limb].pos[0], -0.45, 0.45), 3),
+          roundScalar(clampRange(pose[limb].pos[1], -0.35, 0.35), 3),
+          roundScalar(clampRange(pose[limb].pos[2], -0.48, 0.48), 3),
+        ];
+      }
+
+      const fk = evaluateFK(pose);
+      const minFootY = Math.min(fk["Left Leg"].minY, fk["Right Leg"].minY);
+      if (minFootY < -0.004) {
+        pose.Torso.pos[1] = roundScalar(pose.Torso.pos[1] - minFootY, 3);
+      }
+      if (opts.headLookAtTarget) {
+        pose.Head.rotDeg = unwrapEulerNear(solveHeadLookAt(pose, opts.headLookAtTarget), pose.Head.rotDeg);
+      }
+
+      for (const j of R6_HIERARCHY_ORDER) {
+        const track = safeTracks[j];
+        if (!track) continue;
+        const idx = track.findIndex((k) => Math.round(k.frame) === f);
+        if (idx >= 0) {
+          const posNonZero = pose[j].pos.some((v) => Math.abs(v) > 1e-4);
+          track[idx] = {
+            ...track[idx],
+            pos: posNonZero ? [...pose[j].pos] : undefined,
+            rotDeg: [...pose[j].rotDeg],
+          };
+        }
+      }
+    }
+
+    workingClip = { ...workingClip, tracks: safeTracks };
+  }
+
+  return workingClip;
 }
 
 /** Resets accumulated leg detachment offsets and plants the lowest sole cleanly onto floorY. */
@@ -1721,21 +2360,6 @@ export function simplifyTrackToBezier(kfs: Keyframe[], rotTolDeg = 2.2, posTol =
       rotTangents: { mode: "auto_clamped" },
       posTangents: k.pos ? { mode: "auto_clamped" } : undefined,
     }));
-}
-
-/** Solves interactive 3D Viewport IK Handle aiming for any of the 4 R6 limbs. */
-export function solveLimbIkTarget(basePose: PoseValues, limb: LimbJoint, worldTarget: Vec3, floorLock = false): PoseValues {
-  const next = clonePose(basePose);
-  const fk = evaluateFK(next);
-  const isLeg = limb === "Left Leg" || limb === "Right Leg";
-  const clampedTarget: Vec3 =
-    floorLock && isLeg ? [worldTarget[0], Math.max(0, worldTarget[1]), worldTarget[2]] : worldTarget;
-  const pole: Vec3 = isLeg ? fk.Torso.forward : [0, 1, 0];
-  next[limb].rotDeg = solveLimbAim(next, limb, clampedTarget, 0, pole);
-  if (floorLock && isLeg) {
-    return solveInteractiveFloorConstraint(next, limb, next[limb], undefined, 0);
-  }
-  return next;
 }
 
 /**
@@ -1909,140 +2533,6 @@ export function sculptClipTrajectory(
   }
 
   return { ...baseClip, tracks: nextTracks };
-}
-
-/**
- * Automated Smart Timing & Path Classifier ("Auto Inteligente"):
- * Assigns Linear to flat holds, Quad In + straight to fast strikes/impacts,
- * Cubic Out to follow-through settles, Cubic InOut to windups, and auto_clamped Bezier to mid-swings.
- */
-export function applyAutoSmartMotion(clip: RigClip, targetJoint?: JointName): RigClip {
-  const joints = targetJoint ? [targetJoint] : R6_HIERARCHY_ORDER;
-  const nextTracks = cloneTracksFast(clip.tracks);
-  const markers = clip.markers ?? [];
-
-  for (const j of joints) {
-    const raw = nextTracks[j];
-    if (!raw || raw.length === 0) continue;
-    const sorted = sortKeyframes(raw);
-    const updated: Keyframe[] = [];
-
-    for (let i = 0; i < sorted.length; i++) {
-      const cur = sorted[i];
-      if (i === 0) {
-        updated.push({
-          ...cur,
-          pathMode: "auto",
-          arcDirection: undefined,
-          arcAmount: undefined,
-        });
-        continue;
-      }
-      const prev = sorted[i - 1];
-      const next = sorted[i + 1];
-
-      const angDiff = (a: number, b: number) => {
-        const d = Math.abs(a - b) % 360;
-        return d > 180 ? 360 - d : d;
-      };
-      const angDelta = Math.hypot(
-        angDiff(cur.rotDeg[0], prev.rotDeg[0]),
-        angDiff(cur.rotDeg[1], prev.rotDeg[1]),
-        angDiff(cur.rotDeg[2], prev.rotDeg[2])
-      );
-      const pA = prev.pos ?? [0, 0, 0];
-      const pB = cur.pos ?? [0, 0, 0];
-      const posDelta = Math.hypot(pB[0] - pA[0], pB[1] - pA[1], pB[2] - pA[2]);
-      const span = Math.max(1, cur.frame - prev.frame);
-      const degPerFrame = angDelta / span;
-
-      const prevWasHold =
-        i >= 2 &&
-        (() => {
-          const pp = sorted[i - 2];
-          const ad = Math.hypot(
-            angDiff(prev.rotDeg[0], pp.rotDeg[0]),
-            angDiff(prev.rotDeg[1], pp.rotDeg[1]),
-            angDiff(prev.rotDeg[2], pp.rotDeg[2])
-          );
-          return ad < 2;
-        })();
-
-      const nextAngDelta = next
-        ? Math.hypot(
-            angDiff(next.rotDeg[0], cur.rotDeg[0]),
-            angDiff(next.rotDeg[1], cur.rotDeg[1]),
-            angDiff(next.rotDeg[2], cur.rotDeg[2])
-          )
-        : 0;
-
-      const nearStrike = markers.some(
-        (m) =>
-          Math.abs(m.frame - cur.frame) <= 2 &&
-          (m.kind === "active" || m.kind === "hit" || /hit|strike|snap|impact/i.test(m.label))
-      );
-
-      if (angDelta < 2 && posDelta < 0.02) {
-        updated.push({
-          ...cur,
-          easing: "Linear",
-          direction: "Out",
-          pathMode: "auto",
-          arcDirection: undefined,
-          arcAmount: undefined,
-          rotTangents: undefined,
-          posTangents: undefined,
-        });
-      } else if (degPerFrame >= 10 || span <= 4 || nearStrike) {
-        updated.push({
-          ...cur,
-          easing: "Quad",
-          direction: "In",
-          pathMode: "straight",
-          arcDirection: undefined,
-          arcAmount: undefined,
-          rotTangents: undefined,
-          posTangents: undefined,
-        });
-      } else if (!next || nextAngDelta < 2) {
-        updated.push({
-          ...cur,
-          easing: "Cubic",
-          direction: "Out",
-          pathMode: "auto",
-          arcDirection: undefined,
-          arcAmount: undefined,
-          rotTangents: undefined,
-          posTangents: undefined,
-        });
-      } else if (i === 1 || prevWasHold) {
-        updated.push({
-          ...cur,
-          easing: "Cubic",
-          direction: "InOut",
-          pathMode: "auto",
-          arcDirection: undefined,
-          arcAmount: undefined,
-          rotTangents: undefined,
-          posTangents: undefined,
-        });
-      } else {
-        updated.push({
-          ...cur,
-          easing: "Bezier",
-          direction: "Out",
-          pathMode: "auto",
-          arcDirection: undefined,
-          arcAmount: undefined,
-          rotTangents: { mode: "auto_clamped" },
-          posTangents: cur.pos ? { mode: "auto_clamped" } : undefined,
-        });
-      }
-    }
-    nextTracks[j] = updated;
-  }
-
-  return { ...clip, tracks: nextTracks };
 }
 
 /** Fast structural track clone (replaces slow JSON.parse(JSON.stringify(tracks)) in drag handlers). */

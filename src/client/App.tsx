@@ -161,14 +161,6 @@ export function App() {
       } else if (e.key === "l" || e.key === "L") {
         e.preventDefault();
         s.setFloorLock((v) => !v);
-      } else if (e.key === "p" || e.key === "P") {
-        e.preventDefault();
-        if (s.activeProps.length > 0) {
-          const p = s.activeProps[0];
-          s.updateProp(p.id, { visible: !p.visible });
-        } else {
-          s.selectQuickProp("bo_staff");
-        }
       } else if ((e.key === "r" || e.key === "R") && e.altKey) {
         e.preventDefault();
         s.resetJointAtCurrentFrame();

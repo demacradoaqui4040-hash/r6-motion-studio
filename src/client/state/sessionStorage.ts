@@ -4,11 +4,13 @@ import type { StudioLocale } from "./i18n.js";
 export type SkinPreset = "clean-r6" | "mannequin" | "sumo";
 export type GizmoMode = "rotate" | "translate";
 export type GizmoSpace = "local" | "world";
+export type PoseCompareMode = "side" | "contour";
 
 export interface StageOverlays {
   trails: boolean;
   ghosts: boolean;
   grid: boolean;
+  com: boolean;
 }
 
 export interface CameraSnapshot {
@@ -35,12 +37,14 @@ export interface StudioSessionSnapshot {
   skin: SkinPreset;
   playbackSpeed: number;
   overlays: StageOverlays;
+  poseCompareMode: PoseCompareMode;
   autoKey: boolean;
   floorLock: boolean;
   pinFeet: boolean;
   stabilizeHead: boolean;
   hipPivot: boolean;
   isolateArms: boolean;
+  counterBalance: boolean;
   showInspector: boolean;
   showTimeline: boolean;
   timelineMode: "dope" | "curve";
@@ -60,6 +64,7 @@ export const DEFAULT_STAGE_OVERLAYS: StageOverlays = {
   trails: true,
   ghosts: false,
   grid: true,
+  com: true,
 };
 
 export const DEFAULT_STUDIO_SESSION: StudioSessionSnapshot = {
@@ -71,12 +76,14 @@ export const DEFAULT_STUDIO_SESSION: StudioSessionSnapshot = {
   skin: "clean-r6",
   playbackSpeed: 1,
   overlays: { ...DEFAULT_STAGE_OVERLAYS },
+  poseCompareMode: "side",
   autoKey: true,
   floorLock: true,
   pinFeet: false,
   stabilizeHead: true,
   hipPivot: true,
   isolateArms: false,
+  counterBalance: false,
   showInspector: true,
   showTimeline: true,
   timelineMode: "dope",
@@ -140,10 +147,12 @@ export function loadStudioSession(): StudioSessionSnapshot {
       ...DEFAULT_STUDIO_SESSION,
       ...parsed,
       skin: safeSkin,
+      poseCompareMode: parsed.poseCompareMode === "contour" ? "contour" : "side",
       overlays: {
         trails: parsed.overlays?.trails ?? DEFAULT_STAGE_OVERLAYS.trails,
         ghosts: parsed.overlays?.ghosts ?? DEFAULT_STAGE_OVERLAYS.ghosts,
         grid: parsed.overlays?.grid ?? DEFAULT_STAGE_OVERLAYS.grid,
+        com: parsed.overlays?.com ?? DEFAULT_STAGE_OVERLAYS.com,
       },
       frameByClip: { ...(parsed.frameByClip ?? {}) },
       compareVersionByClip: { ...(parsed.compareVersionByClip ?? {}) },

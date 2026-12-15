@@ -9,6 +9,7 @@ import {
   FlipHorizontal2,
   Folder,
   FolderOpen,
+  HelpCircle,
   History,
   PanelBottom,
   PanelRight,
@@ -18,6 +19,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Sparkles,
   Sword,
   Trash2,
   Undo2,
@@ -25,6 +27,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { PolishPreset } from "../../shared/kinematics.js";
 import type { PropPresetId, PropSocket } from "../../shared/types.js";
 import { getStrings } from "../state/i18n.js";
 import type { SkinPreset, StudioStore } from "../state/useStudioStore.js";
@@ -57,14 +60,20 @@ export function TopCommandBar({
   const [newName, setNewName] = useState("");
   const [clipQuery, setClipQuery] = useState("");
   const [propsOpen, setPropsOpen] = useState(false);
+  const [polishOpen, setPolishOpen] = useState(false);
+  const [polishPreset, setPolishPreset] = useState<PolishPreset>("anime");
+  const [polishIntensity, setPolishIntensity] = useState<number>(75);
   const [exportOpen, setExportOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aiGlow, setAiGlow] = useState(false);
   const projectWrapRef = useRef<HTMLDivElement | null>(null);
   const clipWrapRef = useRef<HTMLDivElement | null>(null);
   const propsWrapRef = useRef<HTMLDivElement | null>(null);
+  const polishWrapRef = useRef<HTMLDivElement | null>(null);
   const exportWrapRef = useRef<HTMLDivElement | null>(null);
   const prefsWrapRef = useRef<HTMLDivElement | null>(null);
+  const shortcutsWrapRef = useRef<HTMLDivElement | null>(null);
   const glbInputRef = useRef<HTMLInputElement | null>(null);
 
   const t = getStrings(store.locale);
@@ -101,7 +110,9 @@ export function TopCommandBar({
   }, [store.aiFlashAt]);
 
   useEffect(() => {
-    if (!exportOpen && !clipMenuOpen && !projectMenuOpen && !prefsOpen && !propsOpen) return;
+    if (!exportOpen && !clipMenuOpen && !projectMenuOpen && !prefsOpen && !propsOpen && !polishOpen && !shortcutsOpen) {
+      return;
+    }
     const onPointerDown = (e: MouseEvent) => {
       if (exportOpen && exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
         setExportOpen(false);
@@ -118,8 +129,14 @@ export function TopCommandBar({
       if (propsOpen && propsWrapRef.current && !propsWrapRef.current.contains(e.target as Node)) {
         setPropsOpen(false);
       }
+      if (polishOpen && polishWrapRef.current && !polishWrapRef.current.contains(e.target as Node)) {
+        setPolishOpen(false);
+      }
       if (prefsOpen && prefsWrapRef.current && !prefsWrapRef.current.contains(e.target as Node)) {
         setPrefsOpen(false);
+      }
+      if (shortcutsOpen && shortcutsWrapRef.current && !shortcutsWrapRef.current.contains(e.target as Node)) {
+        setShortcutsOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -129,7 +146,9 @@ export function TopCommandBar({
         setProjectMenuOpen(false);
         setClipMenuOpen(false);
         setPropsOpen(false);
+        setPolishOpen(false);
         setPrefsOpen(false);
+        setShortcutsOpen(false);
         setCreating(false);
         setCreatingProject(false);
         setClipQuery("");
@@ -141,7 +160,7 @@ export function TopCommandBar({
       window.removeEventListener("mousedown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [clipMenuOpen, exportOpen, prefsOpen, projectMenuOpen, propsOpen]);
+  }, [clipMenuOpen, exportOpen, polishOpen, prefsOpen, projectMenuOpen, propsOpen, shortcutsOpen]);
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -469,20 +488,6 @@ export function TopCommandBar({
                 role="menuitem"
                 disabled={!store.clip.name}
                 onClick={() => {
-                  store.completeMirrorCycle();
-                  setClipMenuOpen(false);
-                }}
-                className="w-full px-2.5 py-1.5 rounded-[8px] text-left text-[12px] text-[#F2F3F5] hover:bg-white/[0.05] flex items-center gap-2 disabled:opacity-40"
-              >
-                <Repeat className="w-3.5 h-3.5 text-[#38D9FF]" />
-                <span>{t.completeCycleLabel}</span>
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                disabled={!store.clip.name}
-                onClick={() => {
                   store.resetClipToRest();
                   setClipMenuOpen(false);
                 }}
@@ -547,7 +552,7 @@ export function TopCommandBar({
           className="pro-snap h-7 px-2.5 rounded-full bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.06] flex items-center gap-1.5 text-[11px] font-medium text-[#A0A4AE] hover:text-[#F2F3F5]"
         >
           <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.7} />
-          <span>{t.project}</span>
+          <span className="hidden md:inline">{t.project}</span>
         </button>
 
         {/* Contextual Props Popover (keeps Props always accessible without stealing a full Inspector tab) */}
@@ -559,6 +564,7 @@ export function TopCommandBar({
             onClick={() => {
               setProjectMenuOpen(false);
               setClipMenuOpen(false);
+              setPolishOpen(false);
               setPropsOpen((v) => !v);
             }}
             title={t.propsTitle}
@@ -569,7 +575,7 @@ export function TopCommandBar({
             }`}
           >
             <Sword className="w-3.5 h-3.5" strokeWidth={1.7} />
-            <span>{t.propsBtn}</span>
+            <span className="hidden md:inline">{t.propsBtn}</span>
             {hasEquippedProp && <span className="w-1.5 h-1.5 rounded-full bg-[#D93842]" />}
           </button>
 
@@ -714,6 +720,134 @@ export function TopCommandBar({
             </div>
           )}
         </div>
+
+        {/* Anime Fluency Polish & Cycle/Overlap Popover ("Pulir") */}
+        <div className="relative" ref={polishWrapRef}>
+          <button
+            type="button"
+            disabled={!store.clip.name}
+            aria-haspopup="dialog"
+            aria-expanded={polishOpen}
+            onClick={() => {
+              setProjectMenuOpen(false);
+              setClipMenuOpen(false);
+              setPropsOpen(false);
+              setPrefsOpen(false);
+              setShortcutsOpen(false);
+              setPolishOpen((v) => !v);
+            }}
+            title={t.polishTitle}
+            className={`pro-snap h-7 px-2.5 rounded-full border flex items-center gap-1.5 text-[11px] font-medium disabled:opacity-40 ${
+              polishOpen
+                ? "bg-[#222328] border-[#38D9FF]/40 text-[#7AE7FF]"
+                : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.06] text-[#F2F3F5]"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#38D9FF]" strokeWidth={1.8} />
+            <span>{t.polishBtn}</span>
+          </button>
+
+          {polishOpen && (
+            <div
+              role="dialog"
+              aria-label={t.polishBtn}
+              className="studio-panel-in fixed left-44 top-12 w-76 p-3.5 rounded-[14px] bg-[#18191C] border border-white/[0.1] shadow-[0_24px_64px_rgba(0,0,0,0.72)] z-50 space-y-3"
+            >
+              <div className="text-[11px] font-semibold text-[#F2F3F5]">{t.polishTitle}</div>
+
+              <div className="space-y-1.5">
+                {(
+                  [
+                    ["anime", t.polishAnime, t.polishAnimeDesc],
+                    ["flow", t.polishFlow, t.polishFlowDesc],
+                    ["clean", t.polishClean, t.polishCleanDesc],
+                  ] as const
+                ).map(([id, title, desc]) => {
+                  const active = polishPreset === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setPolishPreset(id)}
+                      className={`pro-snap w-full px-2.5 py-2 rounded-[10px] text-left border transition-colors ${
+                        active
+                          ? "bg-[#222328] border-[#38D9FF]/45"
+                          : "bg-[#111214] border-white/[0.06] hover:border-white/[0.12]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={`text-[11px] font-semibold ${active ? "text-[#F2F3F5]" : "text-[#A0A4AE]"}`}>
+                          {title}
+                        </span>
+                        {active && <span className="w-1.5 h-1.5 rounded-full bg-[#38D9FF]" />}
+                      </div>
+                      <div className="mt-0.5 text-[10px] leading-snug text-[#6E737F]">{desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {polishPreset !== "clean" && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-[#A0A4AE]">
+                    <span>{t.polishIntensity}</span>
+                    <span className="font-mono-tabular text-[#F2F3F5]">{polishIntensity}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={25}
+                    max={100}
+                    step={5}
+                    value={polishIntensity}
+                    style={{ "--pct": `${((polishIntensity - 25) / 75) * 100}%` } as React.CSSProperties}
+                    onChange={(e) => setPolishIntensity(Number(e.target.value))}
+                    className="pro-slider w-full"
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  store.polishCurrentClip(polishPreset, polishIntensity / 100);
+                  setPolishOpen(false);
+                }}
+                className="pro-btn-crimson w-full h-8 rounded-[9px] text-[11.5px] font-medium text-white flex items-center justify-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{t.applyPolishBtn}</span>
+              </button>
+
+              <div className="pt-2 border-t border-white/[0.08] space-y-1">
+                <div className="text-[10px] font-medium text-[#6E737F]">{t.clipUtilitiesLabel}</div>
+                <div className="grid grid-cols-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      store.completeMirrorCycle();
+                      setPolishOpen(false);
+                    }}
+                    className="pro-snap h-7 px-2.5 rounded-[7px] bg-[#222328] hover:bg-[#2D2F36] text-[11px] text-[#F2F3F5] flex items-center gap-2"
+                  >
+                    <Repeat className="w-3.5 h-3.5 text-[#38D9FF]" />
+                    <span>{t.completeCycleLabel}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      store.applyOverlapInertia(1);
+                      setPolishOpen(false);
+                    }}
+                    className="pro-snap h-7 px-2.5 rounded-[7px] bg-[#222328] hover:bg-[#2D2F36] text-[11px] text-[#F2F3F5] flex items-center gap-2"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#52C168]" />
+                    <span>{t.staggerOverlapLabel}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Center: Show sync pill only when actively saving, syncing, or disconnected after active session */}
@@ -792,6 +926,83 @@ export function TopCommandBar({
         >
           <PanelRight className="w-3.5 h-3.5" strokeWidth={1.75} />
         </button>
+
+        {/* Quick Shortcuts Cheat Sheet (?) */}
+        <div className="relative" ref={shortcutsWrapRef}>
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={shortcutsOpen}
+            aria-label={t.shortcutsBtnTitle}
+            title={t.shortcutsBtnTitle}
+            onClick={() => {
+              setPrefsOpen(false);
+              setPolishOpen(false);
+              setPropsOpen(false);
+              setClipMenuOpen(false);
+              setProjectMenuOpen(false);
+              setShortcutsOpen((v) => !v);
+            }}
+            className={`pro-snap w-7 h-7 rounded-full flex items-center justify-center ${
+              shortcutsOpen ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#A0A4AE] hover:bg-white/[0.08] hover:text-[#F2F3F5]"
+            }`}
+          >
+            <HelpCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
+          </button>
+
+          {shortcutsOpen && (
+            <div
+              role="dialog"
+              aria-label={t.shortcutsModalTitle}
+              className="studio-panel-in fixed right-28 top-12 w-72 p-3.5 rounded-[14px] bg-[#18191C] border border-white/[0.1] shadow-[0_24px_64px_rgba(0,0,0,0.72)] z-50 space-y-2.5"
+            >
+              <div className="text-[11px] font-semibold text-[#F2F3F5]">{t.shortcutsModalTitle}</div>
+
+              {[
+                {
+                  title: t.shortcutCatTransform,
+                  items: [
+                    ["E / W", `${t.rotateTool.replace(/\s*\([^)]*\)/, "")} / ${t.moveTool.replace(/\s*\([^)]*\)/, "")}`],
+                    ["Q", t.spaceToggleTitle.replace(/\s*\([^)]*\)/, "")],
+                    ["Alt", t.altArmsHint],
+                    ["Shift", "0.2x precision"],
+                  ],
+                },
+                {
+                  title: t.shortcutCatView,
+                  items: [
+                    ["G", t.onionSkinTitle.replace(/\s*\([^)]*\)/, "")],
+                    ["L", t.smartRigLabel],
+                    ["1–4 / F", "3/4 · Frente · Lado · Focus"],
+                  ],
+                },
+                {
+                  title: t.shortcutCatTime,
+                  items: [
+                    ["Space", "Play / Pause"],
+                    ["K / A", "Key / Auto-Key"],
+                    ["← / →", "Frame -1 / +1"],
+                    ["Ctrl+Z / Y", "Undo / Redo"],
+                  ],
+                },
+              ].map((grp) => (
+                <div key={grp.title} className="pt-2 border-t border-white/[0.07] space-y-1">
+                  <div className="text-[9.5px] font-semibold uppercase tracking-wider text-[#6E737F]">
+                    {grp.title}
+                  </div>
+                  {grp.items.map(([k, desc]) => (
+                    <div key={k} className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-[#A0A4AE] truncate">{desc}</span>
+                      <kbd className="px-1.5 py-0.5 rounded-[5px] bg-[#222328] border border-white/[0.08] font-mono-tabular text-[9.5px] text-[#F2F3F5] shrink-0">
+                        {k}
+                      </kbd>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* Clean Global Preferences Popover (Concentric 14px -> 8px -> 6px) */}
         <div className="relative" ref={prefsWrapRef}>
@@ -889,6 +1100,35 @@ export function TopCommandBar({
                     onClick={() => store.setOverlays((o) => ({ ...o, grid: true }))}
                     className={`pro-snap rounded-[6px] text-[10px] font-medium ${
                       store.overlays.grid ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                    }`}
+                  >
+                    ON
+                  </button>
+                </div>
+              </div>
+
+              {/* Center of Mass Floor Projection Switch */}
+              <div className="pt-2 border-t border-white/[0.07] flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[#A0A4AE]">{t.comOverlayLabel}</span>
+                <div
+                  role="switch"
+                  aria-checked={store.overlays.com}
+                  className="bg-[#111214] rounded-[8px] p-[2px] grid grid-cols-2 gap-0.5 w-24 h-6"
+                >
+                  <button
+                    type="button"
+                    onClick={() => store.setOverlays((o) => ({ ...o, com: false }))}
+                    className={`pro-snap rounded-[6px] text-[10px] font-medium ${
+                      !store.overlays.com ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                    }`}
+                  >
+                    OFF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => store.setOverlays((o) => ({ ...o, com: true }))}
+                    className={`pro-snap rounded-[6px] text-[10px] font-medium ${
+                      store.overlays.com ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
                     }`}
                   >
                     ON
