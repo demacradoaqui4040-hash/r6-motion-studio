@@ -365,16 +365,15 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                 <button
                   type="button"
                   disabled={!store.floorLock}
-                  onClick={() => store.setPinFeet((v) => !v)}
-                  title={t.pinFeetTitle}
-                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35 ${
-                    store.pinFeet && store.floorLock
-                      ? "bg-[#2D2F36] text-[#FF8F96] border border-[#D93842]/40"
-                      : "bg-[#111214] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                  onClick={() => store.setHipPivot((v) => !v)}
+                  title={t.hipPivotTitle}
+                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                    store.hipPivot && store.floorLock
+                      ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
+                      : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
                   }`}
                 >
-                  <Anchor className="w-3 h-3" />
-                  <span>{t.pinFeetLabel}</span>
+                  <span className="truncate">{t.hipPivotLabel}</span>
                 </button>
                 <button
                   type="button"
@@ -383,11 +382,38 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                   title={t.autoHeadTitle}
                   className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
                     store.stabilizeHead && store.floorLock
-                      ? "bg-[#2D2F36] text-[#F2F3F5]"
+                      ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
                       : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
                   }`}
                 >
-                  <span>{t.autoHeadLabel}</span>
+                  <span className="truncate">{t.autoHeadLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!store.floorLock}
+                  onClick={() => store.setIsolateArms((v) => !v)}
+                  title={t.isolateArmsTitle}
+                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
+                    store.isolateArms && store.floorLock
+                      ? "bg-[#2D2F36] text-[#38D9FF] border border-[#38D9FF]/40"
+                      : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                  }`}
+                >
+                  <span className="truncate">{t.isolateArmsLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!store.floorLock}
+                  onClick={() => store.setPinFeet((v) => !v)}
+                  title={t.pinFeetTitle}
+                  className={`pro-snap h-7 px-2 rounded-[6px] text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35 ${
+                    store.pinFeet && store.floorLock
+                      ? "bg-[#2D2F36] text-[#FF8F96] border border-[#D93842]/40"
+                      : "bg-[#111214] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                  }`}
+                >
+                  <Anchor className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{t.pinFeetLabel}</span>
                 </button>
               </div>
 

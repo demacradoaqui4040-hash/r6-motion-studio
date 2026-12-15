@@ -923,6 +923,97 @@ export function mirrorClipLR(clip: RigClip): RigClip {
   };
 }
 
+export function completeMirrorCycleLR(clip: RigClip): RigClip {
+  if (clip.durationFrames < 2) return clip;
+  const dur = clip.durationFrames;
+  const half = dur / 2;
+
+  const flipChan = (
+    chan: ChannelTangents | undefined,
+    flipAxes: [boolean, boolean, boolean]
+  ): ChannelTangents | undefined => {
+    if (!chan) return undefined;
+    const mapTriple = (
+      arr?: [BezierHandle2D, BezierHandle2D, BezierHandle2D]
+    ): [BezierHandle2D, BezierHandle2D, BezierHandle2D] | undefined => {
+      if (!arr) return undefined;
+      return [
+        flipAxes[0] ? { dt: arr[0].dt, dv: -arr[0].dv } : { ...arr[0] },
+        flipAxes[1] ? { dt: arr[1].dt, dv: -arr[1].dv } : { ...arr[1] },
+        flipAxes[2] ? { dt: arr[2].dt, dv: -arr[2].dv } : { ...arr[2] },
+      ];
+    };
+    return {
+      mode: chan.mode,
+      ...(chan.in ? { in: mapTriple(chan.in) } : {}),
+      ...(chan.out ? { out: mapTriple(chan.out) } : {}),
+    };
+  };
+
+  const cloneKf = (k: Keyframe, frame: number, mirror: boolean): Keyframe => {
+    const cleanPos: Vec3 | undefined = k.pos
+      ? mirror
+        ? [-k.pos[0], k.pos[1], k.pos[2]]
+        : [...k.pos]
+      : undefined;
+    const cleanRot: Vec3 = mirror ? [k.rotDeg[0], -k.rotDeg[1], -k.rotDeg[2]] : [...k.rotDeg];
+    const nextArcDir =
+      mirror && k.arcDirection === "left"
+        ? "right"
+        : mirror && k.arcDirection === "right"
+          ? "left"
+          : k.arcDirection;
+    return {
+      ...k,
+      frame,
+      ...(cleanPos ? { pos: cleanPos } : { pos: undefined }),
+      rotDeg: cleanRot,
+      ...(nextArcDir ? { arcDirection: nextArcDir } : {}),
+      ...(k.rotTangents
+        ? { rotTangents: mirror ? flipChan(k.rotTangents, [false, true, true]) : k.rotTangents }
+        : {}),
+      ...(k.posTangents
+        ? { posTangents: mirror ? flipChan(k.posTangents, [true, false, false]) : k.posTangents }
+        : {}),
+    };
+  };
+
+  const buildTrack = (firstHalfSrc?: Keyframe[], secondHalfSrc?: Keyframe[]): Keyframe[] | undefined => {
+    const h1 = sortKeyframes(firstHalfSrc ?? []).filter((k) => k.frame >= 0 && k.frame < half);
+    const h2Src = sortKeyframes(secondHalfSrc ?? []).filter((k) => k.frame >= 0 && k.frame < half);
+    if (h1.length === 0 && h2Src.length === 0) return undefined;
+
+    const byFrame = new Map<number, Keyframe>();
+    for (const k of h1) {
+      byFrame.set(Math.round(k.frame), cloneKf(k, Math.round(k.frame), false));
+    }
+    for (const k of h2Src) {
+      const f2 = Math.min(dur, Math.round(k.frame + half));
+      byFrame.set(f2, cloneKf(k, f2, true));
+    }
+    const zeroKey = h1.find((k) => Math.round(k.frame) === 0);
+    if (zeroKey) {
+      byFrame.set(dur, cloneKf(zeroKey, dur, false));
+    }
+    return Array.from(byFrame.values()).sort((a, b) => a.frame - b.frame);
+  };
+
+  return {
+    ...clip,
+    loop: true,
+    tracks: {
+      HumanoidRootPart: buildTrack(clip.tracks.HumanoidRootPart, clip.tracks.HumanoidRootPart),
+      Torso: buildTrack(clip.tracks.Torso, clip.tracks.Torso),
+      Head: buildTrack(clip.tracks.Head, clip.tracks.Head),
+      "Left Arm": buildTrack(clip.tracks["Left Arm"], clip.tracks["Right Arm"]),
+      "Right Arm": buildTrack(clip.tracks["Right Arm"], clip.tracks["Left Arm"]),
+      "Left Leg": buildTrack(clip.tracks["Left Leg"], clip.tracks["Right Leg"]),
+      "Right Leg": buildTrack(clip.tracks["Right Leg"], clip.tracks["Left Leg"]),
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 /** Detects pairwise OBB overlap depth across R6 limbs, Torso, and Head (excluding upper shoulder ball-joint cap). */
 export function detectSelfCollisions(
   fk: Record<JointName, EvaluatedPart>,
@@ -1207,6 +1298,8 @@ export interface SmartRigOptions {
   floorY?: number;
   pinFeet?: boolean;
   stabilizeHead?: boolean;
+  hipPivot?: boolean;
+  isolateArms?: boolean;
   lockedJoints?: Partial<Record<JointName, boolean>>;
 }
 
@@ -1257,7 +1350,10 @@ export function solveInteractiveFloorConstraint(
   const floorY = opts.floorY ?? 0;
   const pinFeet = Boolean(opts.pinFeet);
   const stabilizeHead = Boolean(opts.stabilizeHead);
+  const hipPivot = Boolean(opts.hipPivot);
+  const isolateArms = Boolean(opts.isolateArms);
   const lockedJoints = opts.lockedJoints ?? {};
+  const posWasProvided = Boolean(patch.pos);
 
   const baseFk = evaluateFK(basePose);
   const next = clonePose(basePose);
@@ -1288,6 +1384,28 @@ export function solveInteractiveFloorConstraint(
   }
 
   if (editedJoint === "Torso") {
+    const torsoRotChanged =
+      Math.hypot(
+        next.Torso.rotDeg[0] - basePose.Torso.rotDeg[0],
+        next.Torso.rotDeg[1] - basePose.Torso.rotDeg[1],
+        next.Torso.rotDeg[2] - basePose.Torso.rotDeg[2]
+      ) > 0.05;
+    const pureTorsoRotation = torsoRotChanged && !posWasProvided;
+
+    // Hip Pivot: rotate Torso around pelvis baseWorld [0, -1, 0] instead of belly center
+    if (hipPivot && pureTorsoRotation) {
+      const pelvisWorld = baseFk.Torso.baseWorld;
+      const hrp = baseFk.HumanoidRootPart;
+      const newTorsoWorldQ = quatNorm(quatMul(hrp.rotationQuat, quatFromEulerXYZDeg(next.Torso.rotDeg)));
+      const newCenterWorld = add3(pelvisWorld, quatRotateVec3(newTorsoWorldQ, [0, 1, 0]));
+      const localCenter = quatRotateVec3(quatConjugate(hrp.rotationQuat), sub3(newCenterWorld, hrp.center));
+      next.Torso.pos = [
+        roundScalar(localCenter[0], 3),
+        roundScalar(localCenter[1], 3),
+        roundScalar(localCenter[2], 3),
+      ];
+    }
+
     let candFk = evaluateFK(next);
     // Prevent waist/lower pelvis from burrowing below the arena floor at any lean angle.
     const minPelvisY = floorY + 0.55;
@@ -1300,12 +1418,6 @@ export function solveInteractiveFloorConstraint(
       candFk.Torso.center[0] - baseFk.Torso.center[0],
       candFk.Torso.center[2] - baseFk.Torso.center[2],
     ];
-    const torsoRotChanged =
-      Math.hypot(
-        next.Torso.rotDeg[0] - basePose.Torso.rotDeg[0],
-        next.Torso.rotDeg[1] - basePose.Torso.rotDeg[1],
-        next.Torso.rotDeg[2] - basePose.Torso.rotDeg[2]
-      ) > 0.05;
 
     const baseDrop = Math.max(0, R6_REST_ROOT_Y - (baseFk.Torso.center[1] - floorY));
     const nowDrop = Math.max(0, R6_REST_ROOT_Y - (candFk.Torso.center[1] - floorY));
@@ -1349,6 +1461,29 @@ export function solveInteractiveFloorConstraint(
           : Math.hypot(legBase.forward[0], legBase.forward[2]) > 0.2
             ? (Math.atan2(-legBase.forward[0], -legBase.forward[2]) * 180) / Math.PI
             : 0;
+
+      // Pure Torso Rotation: decouple legs in ANY pose (standing, crouched, sprinting, airborne)
+      // so turning the chest never twists stride legs or triggers fake squat bends.
+      if (pureTorsoRotation) {
+        const legLocalQ = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), legBase.rotationQuat));
+        next[leg].rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(legLocalQ), basePose[leg].rotDeg).map((v) =>
+          roundScalar(v, 2)
+        ) as Vec3;
+        next[leg].pos = [0, 0, 0];
+
+        if (pinFeet && wasGrounded) {
+          const afterRotFk = evaluateFK(next)[leg];
+          const deltaTip = sub3([goalX, afterRotFk.tipWorld[1], goalZ], afterRotFk.tipWorld);
+          const localPinShift = quatRotateVec3(quatConjugate(candFk.Torso.rotationQuat), deltaTip);
+          next[leg].pos = [roundScalar(localPinShift[0], 3), 0, roundScalar(localPinShift[2], 3)];
+          clampLegAttachmentOffset(next, leg, candFk.Torso.rotationQuat, floorY);
+          return;
+        }
+
+        const afterRotFk = evaluateFK(next)[leg];
+        liftPartAboveFloor(next, leg, candFk.Torso.rotationQuat, afterRotFk.minY, floorY);
+        return;
+      }
 
       // Case A: Jumping above rest height
       if (isAirborne) {
@@ -1428,13 +1563,27 @@ export function solveInteractiveFloorConstraint(
     solveLeg("Left Leg", anchors?.leftTip, anchors?.leftYawDeg);
     solveLeg("Right Leg", anchors?.rightTip, anchors?.rightYawDeg);
 
-    // Optional Head Horizon Stabilization: keeps Head balanced against sudden Torso lean/twist
+    // Optional Arm Isolation: keep Left/Right Arms steady in world space while twisting/leaning Torso
+    if (isolateArms && torsoRotChanged) {
+      for (const arm of ["Left Arm", "Right Arm"] as const) {
+        if (lockedJoints[arm]) continue;
+        const armLocalQ = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), baseFk[arm].rotationQuat));
+        next[arm].rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(armLocalQ), basePose[arm].rotDeg).map((v) =>
+          roundScalar(v, 2)
+        ) as Vec3;
+      }
+    }
+
+    // Axis-Aware Head Horizon Stabilization: resists ~85% Yaw/Roll twist and ~65% Pitch lean
     if (stabilizeHead && torsoRotChanged && !lockedJoints.Head) {
       const deltaTorso = quatNorm(quatMul(candFk.Torso.rotationQuat, quatConjugate(baseFk.Torso.rotationQuat)));
-      const partialTorso = quatSlerpSafe([0, 0, 0, 1], deltaTorso, 0.45);
+      const [dPitch, dYaw, dRoll] = eulerXYZDegFromQuat(deltaTorso);
+      const partialTorso = quatFromEulerXYZDeg([dPitch * 0.35, dYaw * 0.15, dRoll * 0.15]);
       const desiredHeadWorld = quatNorm(quatMul(partialTorso, baseFk.Head.rotationQuat));
       const headLocal = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), desiredHeadWorld));
-      next.Head.rotDeg = eulerXYZDegFromQuat(headLocal).map((v) => roundScalar(v, 2)) as Vec3;
+      next.Head.rotDeg = unwrapEulerNear(eulerXYZDegFromQuat(headLocal), basePose.Head.rotDeg).map((v) =>
+        roundScalar(v, 2)
+      ) as Vec3;
     }
 
     const finalFk = evaluateFK(next);

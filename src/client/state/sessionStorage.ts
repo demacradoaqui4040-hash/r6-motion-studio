@@ -39,6 +39,8 @@ export interface StudioSessionSnapshot {
   floorLock: boolean;
   pinFeet: boolean;
   stabilizeHead: boolean;
+  hipPivot: boolean;
+  isolateArms: boolean;
   showInspector: boolean;
   showTimeline: boolean;
   timelineMode: "dope" | "curve";
@@ -73,6 +75,8 @@ export const DEFAULT_STUDIO_SESSION: StudioSessionSnapshot = {
   floorLock: true,
   pinFeet: false,
   stabilizeHead: true,
+  hipPivot: true,
+  isolateArms: false,
   showInspector: true,
   showTimeline: true,
   timelineMode: "dope",

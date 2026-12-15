@@ -119,6 +119,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
 
   const dragCanceledRef = useRef(false);
   const shiftHeldRef = useRef(false);
+  const altHeldRef = useRef(false);
   const camGlideRef = useRef<{
     startPos: THREE.Vector3;
     endPos: THREE.Vector3;
@@ -615,15 +616,22 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       if (dragState) {
         dragState.lastLocalRotDeg = [...rotDeg];
       }
-      st.previewJointAtCurrentFrame(joint, {
-        rotDeg: [
-          Math.round(rotDeg[0] * 10) / 10,
-          Math.round(rotDeg[1] * 10) / 10,
-          Math.round(rotDeg[2] * 10) / 10,
-        ],
-      });
+      st.previewJointAtCurrentFrame(
+        joint,
+        {
+          rotDeg: [
+            Math.round(rotDeg[0] * 10) / 10,
+            Math.round(rotDeg[1] * 10) / 10,
+            Math.round(rotDeg[2] * 10) / 10,
+          ],
+        },
+        joint === "Torso" && altHeldRef.current ? { isolateArms: true } : undefined
+      );
       const fkAfter = evaluateFK(st.getLatestPose());
       syncRigMeshesFromFK(sceneRefs.current.rigMeshes, fkAfter);
+      if (joint === "Torso" && st.floorLock && st.hipPivot) {
+        pivotProxy.position.set(fkAfter.Torso.baseWorld[0], fkAfter.Torso.baseWorld[1], fkAfter.Torso.baseWorld[2]);
+      }
 
       let deltaText = `${axisName}`;
       if (dragState) {
@@ -646,6 +654,9 @@ export function ViewportStage({ store }: { store: StudioStore }) {
           sign = axisVec.dot(refAxis) >= 0 ? 1 : -1;
         }
         deltaText = `${axisName} ${sign >= 0 ? "+" : "-"}${angleDeg.toFixed(1)}°`;
+        if (joint === "Torso" && (altHeldRef.current || st.isolateArms)) {
+          deltaText += ` · ${getStrings(st.locale).altArmsHint}`;
+        }
       }
       setDragReadout({
         label: joint,
@@ -681,6 +692,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
 
     const onKeyChange = (e: KeyboardEvent) => {
       shiftHeldRef.current = e.shiftKey;
+      altHeldRef.current = e.altKey;
       if (
         e.type === "keydown" &&
         e.key === "Escape" &&
@@ -693,6 +705,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     };
     const onWindowBlur = () => {
       shiftHeldRef.current = false;
+      altHeldRef.current = false;
     };
     window.addEventListener("keydown", onKeyChange, true);
     window.addEventListener("keyup", onKeyChange, true);
@@ -1309,6 +1322,8 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         const part = fk[joint];
         if (joint === "HumanoidRootPart") {
           refs.pivotProxy.position.set(part.center[0], part.center[1], part.center[2]);
+        } else if (joint === "Torso" && store.gizmoMode === "rotate" && store.floorLock && store.hipPivot) {
+          refs.pivotProxy.position.set(part.baseWorld[0], part.baseWorld[1], part.baseWorld[2]);
         } else {
           const parentPart = fk[desc.parent!];
           const anchor = add3(
@@ -1601,6 +1616,8 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     dragEndSeq,
     store.lockedJoints,
     store.hiddenJoints,
+    store.floorLock,
+    store.hipPivot,
   ]);
 
   // Clear stale 3D trail node selection/hover when its keyframe is deleted or trails are hidden

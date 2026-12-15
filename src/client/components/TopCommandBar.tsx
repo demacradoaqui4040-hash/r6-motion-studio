@@ -14,6 +14,7 @@ import {
   PanelRight,
   Plus,
   Redo2,
+  Repeat,
   RotateCcw,
   Search,
   Settings,
@@ -461,6 +462,20 @@ export function TopCommandBar({
               >
                 <FlipHorizontal2 className="w-3.5 h-3.5 text-[#A0A4AE]" />
                 <span>{t.mirrorWholeClip}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!store.clip.name}
+                onClick={() => {
+                  store.completeMirrorCycle();
+                  setClipMenuOpen(false);
+                }}
+                className="w-full px-2.5 py-1.5 rounded-[8px] text-left text-[12px] text-[#F2F3F5] hover:bg-white/[0.05] flex items-center gap-2 disabled:opacity-40"
+              >
+                <Repeat className="w-3.5 h-3.5 text-[#38D9FF]" />
+                <span>{t.completeCycleLabel}</span>
               </button>
 
               <button

@@ -4,6 +4,7 @@ import {
   type FloorConstraintAnchors,
   centerAndPlantFeet,
   clipsStructurallyEqual,
+  completeMirrorCycleLR,
   computeBreakdownPose,
   createRestPose,
   evaluateClipPose,
@@ -119,6 +120,8 @@ export function useStudioStore() {
   const [floorLock, setFloorLockState] = useState<boolean>(initialSession.floorLock);
   const [pinFeet, setPinFeetState] = useState<boolean>(initialSession.pinFeet);
   const [stabilizeHead, setStabilizeHeadState] = useState<boolean>(initialSession.stabilizeHead);
+  const [hipPivot, setHipPivotState] = useState<boolean>(initialSession.hipPivot);
+  const [isolateArms, setIsolateArmsState] = useState<boolean>(initialSession.isolateArms);
   const [locale, setLocaleState] = useState<StudioLocale>(initialSession.locale);
   const [lockedJoints, setLockedJoints] = useState<Partial<Record<JointName, boolean>>>({});
   const [hiddenJoints, setHiddenJoints] = useState<Partial<Record<JointName, boolean>>>({});
@@ -174,6 +177,8 @@ export function useStudioStore() {
   const floorLockRef = useRef<boolean>(floorLock);
   const pinFeetRef = useRef<boolean>(pinFeet);
   const stabilizeHeadRef = useRef<boolean>(stabilizeHead);
+  const hipPivotRef = useRef<boolean>(hipPivot);
+  const isolateArmsRef = useRef<boolean>(isolateArms);
   const lockedJointsRef = useRef<Partial<Record<JointName, boolean>>>(lockedJoints);
   const trailFalloffRef = useRef<number>(trailFalloff);
 
@@ -365,6 +370,24 @@ export function useStudioStore() {
       const next = typeof val === "function" ? val(prev) : val;
       stabilizeHeadRef.current = next;
       saveStudioSessionPatch({ stabilizeHead: next });
+      return next;
+    });
+  }, []);
+
+  const setHipPivot = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setHipPivotState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      hipPivotRef.current = next;
+      saveStudioSessionPatch({ hipPivot: next });
+      return next;
+    });
+  }, []);
+
+  const setIsolateArms = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setIsolateArmsState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      isolateArmsRef.current = next;
+      saveStudioSessionPatch({ isolateArms: next });
       return next;
     });
   }, []);
@@ -1011,7 +1034,8 @@ export function useStudioStore() {
       },
       previewOnly: boolean,
       label?: string,
-      pushUndo = true
+      pushUndo = true,
+      rigOpts?: { isolateArms?: boolean }
     ) => {
       const f = frameRef.current;
       const tx = txRef.current;
@@ -1028,20 +1052,21 @@ export function useStudioStore() {
       if (isFloorAffected) {
         const baseClip = tx && previewOnly ? tx.startEntry.clip : clipRef.current;
         const basePose = tx && previewOnly ? tx.startPose : getLatestPose();
-        const latestJoint = getLatestPose()[joint];
         const mergedPatch = {
-          pos: patch.pos ?? [...latestJoint.pos],
-          rotDeg: patch.rotDeg ?? [...latestJoint.rotDeg],
+          ...(patch.pos !== undefined ? { pos: patch.pos } : {}),
+          ...(patch.rotDeg !== undefined ? { rotDeg: patch.rotDeg } : {}),
         };
         const solvedPose = solveInteractiveFloorConstraint(basePose, joint, mergedPatch, tx?.anchors, {
           floorY: 0,
           pinFeet: pinFeetRef.current,
           stabilizeHead: stabilizeHeadRef.current,
+          hipPivot: hipPivotRef.current,
+          isolateArms: rigOpts?.isolateArms ?? isolateArmsRef.current,
           lockedJoints: lockedJointsRef.current,
         });
         const touched: JointName[] = [joint];
         if (joint === "Torso") {
-          for (const comp of ["Left Leg", "Right Leg", "Head"] as const) {
+          for (const comp of ["Left Leg", "Right Leg", "Head", "Left Arm", "Right Arm"] as const) {
             if (lockedJointsRef.current[comp]) continue;
             const changedPos = [0, 1, 2].some(
               (k) => Math.abs(solvedPose[comp].pos[k] - basePose[comp].pos[k]) > 1e-4
@@ -1137,9 +1162,10 @@ export function useStudioStore() {
         pathMode?: PathMode;
         arcDirection?: ArcDirection;
         arcAmount?: number;
-      }
+      },
+      rigOpts?: { isolateArms?: boolean }
     ) => {
-      applyConstrainedJointDelta(joint, patch, true);
+      applyConstrainedJointDelta(joint, patch, true, undefined, true, rigOpts);
     },
     [applyConstrainedJointDelta]
   );
@@ -1220,7 +1246,7 @@ export function useStudioStore() {
         const j = overrideJoint ?? selectedJointRef.current;
         const jointsToKey: JointName[] = [j];
         if (j === "Torso" && scratch) {
-          for (const comp of ["Left Leg", "Right Leg", "Head"] as const) {
+          for (const comp of ["Left Leg", "Right Leg", "Head", "Left Arm", "Right Arm"] as const) {
             if (scratch[comp] && !lockedJointsRef.current[comp]) {
               jointsToKey.push(comp);
             }
@@ -1518,6 +1544,19 @@ export function useStudioStore() {
     setScratchPose(null);
     commitClipChange(mirrorClipLR(clipRef.current), "Mirror Whole Clip");
   }, [commitClipChange]);
+
+  const completeMirrorCycle = useCallback(() => {
+    if (!clipRef.current.name) return;
+    scratchPoseRef.current = null;
+    setScratchPose(null);
+    commitClipChange(completeMirrorCycleLR(clipRef.current), "Complete Cycle L↔R");
+    pushToast(
+      locale === "es"
+        ? "Ciclo simétrico L↔R completado (loop activado)"
+        : "Symmetric L↔R cycle completed (loop enabled)",
+      "success"
+    );
+  }, [commitClipChange, locale, pushToast]);
 
   const undo = useCallback(() => {
     const entry = undoStackRef.current.pop();
@@ -2462,6 +2501,10 @@ export function useStudioStore() {
     setPinFeet,
     stabilizeHead,
     setStabilizeHead,
+    hipPivot,
+    setHipPivot,
+    isolateArms,
+    setIsolateArms,
     locale,
     setLocale,
     lockedJoints,
@@ -2514,6 +2557,7 @@ export function useStudioStore() {
     centerAndPlantFeetAtCurrentFrame,
     mirrorCurrentPose,
     mirrorWholeClip,
+    completeMirrorCycle,
     resetClipToRest,
     setKeyframeTangentMode,
     setKeyframeTangentHandle,

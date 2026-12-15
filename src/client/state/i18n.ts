@@ -90,6 +90,12 @@ export interface StudioStrings {
   pinFeetTitle: string;
   autoHeadLabel: string;
   autoHeadTitle: string;
+  hipPivotLabel: string;
+  hipPivotTitle: string;
+  isolateArmsLabel: string;
+  isolateArmsTitle: string;
+  completeCycleLabel: string;
+  altArmsHint: string;
   plantCenterFeet: string;
   plantCenterTitle: string;
   breakdownerLabel: string;
@@ -311,6 +317,12 @@ const ES: StudioStrings = {
   pinFeetTitle: "OFF: pies siguen al Torso · ON: pies clavados al piso con auto-paso",
   autoHeadLabel: "Auto-Cabeza",
   autoHeadTitle: "Estabiliza la cabeza hacia el horizonte al inclinar o girar el Torso",
+  hipPivotLabel: "Pivote Cadera",
+  hipPivotTitle: "Rota el Torso apoyado en la cintura/pelvis sin desenganchar las piernas",
+  isolateArmsLabel: "Aislar Brazos",
+  isolateArmsTitle: "Mantiene los brazos fijos en el espacio al girar el Torso (también manteniendo Alt)",
+  completeCycleLabel: "Completar Ciclo L↔R",
+  altArmsHint: "Alt: Brazos fijos",
   plantCenterFeet: "Plantar y Centrar Pies",
   plantCenterTitle: "Recentra las piernas bajo la cadera y planta la suela en Y = 0",
   breakdownerLabel: "Intermedio",
@@ -529,6 +541,12 @@ const EN: StudioStrings = {
   pinFeetTitle: "OFF: feet follow Torso · ON: feet pin to floor with auto-step",
   autoHeadLabel: "Auto-Head",
   autoHeadTitle: "Stabilizes Head toward horizon while tilting or twisting Torso",
+  hipPivotLabel: "Hip Pivot",
+  hipPivotTitle: "Pivots Torso rotation around the waist/pelvis so hips stay grounded",
+  isolateArmsLabel: "Isolate Arms",
+  isolateArmsTitle: "Keeps arms steady in world space while twisting Torso (or hold Alt)",
+  completeCycleLabel: "Complete Cycle L↔R",
+  altArmsHint: "Alt: Arms isolated",
   plantCenterFeet: "Plant & Center Feet",
   plantCenterTitle: "Re-centers legs beneath hips and plants sole at Y = 0",
   breakdownerLabel: "Breakdowner",
