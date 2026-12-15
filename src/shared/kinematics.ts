@@ -1,0 +1,2014 @@
+import { computeAutoClampedSlope, evaluateCubicBezierAtX, evaluateEasing } from "./easing.js";
+import {
+  add3,
+  cross3,
+  dot3,
+  eulerXYZDegFromQuat,
+  len3,
+  lerp3,
+  norm3,
+  obbOverlapDepth,
+  quatConjugate,
+  quatFromAxisAngle,
+  quatFromEulerXYZDeg,
+  quatFromUnitVectors,
+  quatMul,
+  quatNorm,
+  quatRotateVec3,
+  round3,
+  scale3,
+  sub3,
+} from "./math3d.js";
+import { R6_HIERARCHY_ORDER, R6_JOINTS, R6_REST_ROOT_Y, R6_SELF_COLLISION_PAIRS } from "./rigSchema.js";
+import type {
+  BezierHandle2D,
+  ChannelTangents,
+  EasingStyle,
+  EvaluatedPart,
+  IkPoseRequest,
+  JointName,
+  JointTransformValue,
+  Keyframe,
+  LimbJoint,
+  PoseValues,
+  Quat,
+  RigClip,
+  SelfCollisionHit,
+  StyleHelperRequest,
+  TangentMode,
+  Vec3,
+} from "./types.js";
+
+const DEG2RAD = Math.PI / 180;
+
+export function createRestPose(): PoseValues {
+  return {
+    HumanoidRootPart: { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    Torso: { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    Head: { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    "Left Arm": { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    "Right Arm": { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    "Left Leg": { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    "Right Leg": { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+  };
+}
+
+export function clonePose(pose: PoseValues): PoseValues {
+  const out = {} as PoseValues;
+  for (const name of R6_HIERARCHY_ORDER) {
+    out[name] = {
+      pos: [...pose[name].pos],
+      rotDeg: [...pose[name].rotDeg],
+    };
+  }
+  return out;
+}
+
+export function sortKeyframes(kfs: Keyframe[]): Keyframe[] {
+  return [...kfs].sort((a, b) => a.frame - b.frame);
+}
+
+function alignQuatHemisphere(ref: Quat, q: Quat): Quat {
+  const dot = ref[0] * q[0] + ref[1] * q[1] + ref[2] * q[2] + ref[3] * q[3];
+  return dot < 0 ? [-q[0], -q[1], -q[2], -q[3]] : q;
+}
+
+function hermiteVec3(p1: Vec3, m1: Vec3, p2: Vec3, m2: Vec3, t: number): Vec3 {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  return [
+    h00 * p1[0] + h10 * m1[0] + h01 * p2[0] + h11 * m2[0],
+    h00 * p1[1] + h10 * m1[1] + h01 * p2[1] + h11 * m2[1],
+    h00 * p1[2] + h10 * m1[2] + h01 * p2[2] + h11 * m2[2],
+  ];
+}
+
+function hermiteQuat(q1: Quat, m1: Quat, q2: Quat, m2: Quat, t: number): Quat {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  const rx = h00 * q1[0] + h10 * m1[0] + h01 * q2[0] + h11 * m2[0];
+  const ry = h00 * q1[1] + h10 * m1[1] + h01 * q2[1] + h11 * m2[1];
+  const rz = h00 * q1[2] + h10 * m1[2] + h01 * q2[2] + h11 * m2[2];
+  const rw = h00 * q1[3] + h10 * m1[3] + h01 * q2[3] + h11 * m2[3];
+  const l = Math.hypot(rx, ry, rz, rw) || 1;
+  return [rx / l, ry / l, rz / l, rw / l];
+}
+
+function sampleSplineSegment(sorted: Keyframe[], idxA: number, t: number, loop: boolean, durationFrames: number): JointTransformValue {
+  const n = sorted.length;
+  const a = sorted[idxA];
+  const b = sorted[(idxA + 1) % n];
+
+  const hasPrev = loop || idxA > 0;
+  const hasNext = loop || idxA + 2 < n;
+  const prev = hasPrev ? sorted[(idxA - 1 + n) % n] : a;
+  const next = hasNext ? sorted[(idxA + 2) % n] : b;
+
+  const dt1 = Math.max(1e-4, b.frame > a.frame ? b.frame - a.frame : durationFrames - a.frame + b.frame);
+  const dt0 = hasPrev ? Math.max(1e-4, a.frame >= prev.frame ? a.frame - prev.frame : durationFrames - prev.frame + a.frame) : dt1;
+  const dt2 = hasNext ? Math.max(1e-4, next.frame >= b.frame ? next.frame - b.frame : durationFrames - b.frame + next.frame) : dt1;
+
+  const p0 = prev.pos ?? [0, 0, 0];
+  const p1 = a.pos ?? [0, 0, 0];
+  const p2 = b.pos ?? [0, 0, 0];
+  const p3 = next.pos ?? [0, 0, 0];
+
+  const clampedPosTan = (left: Vec3, mid: Vec3, right: Vec3, dl: number, dr: number, hasL: boolean, hasR: boolean): Vec3 => {
+    if (!hasL || !hasR) return [0, 0, 0];
+    return [
+      computeAutoClampedSlope(-dl, left[0], 0, mid[0], dr, right[0]) * dt1,
+      computeAutoClampedSlope(-dl, left[1], 0, mid[1], dr, right[1]) * dt1,
+      computeAutoClampedSlope(-dl, left[2], 0, mid[2], dr, right[2]) * dt1,
+    ];
+  };
+
+  const mp1 = clampedPosTan(p0, p1, p2, dt0, dt1, hasPrev, true);
+  const mp2 = clampedPosTan(p1, p2, p3, dt1, dt2, true, hasNext);
+  const pos = hermiteVec3(p1, mp1, p2, mp2, t);
+
+  const q1Raw = quatFromEulerXYZDeg(a.rotDeg);
+  const q0 = alignQuatHemisphere(q1Raw, quatFromEulerXYZDeg(prev.rotDeg));
+  const q1 = q1Raw;
+  const q2 = alignQuatHemisphere(q1, quatFromEulerXYZDeg(b.rotDeg));
+  const q3 = alignQuatHemisphere(q2, quatFromEulerXYZDeg(next.rotDeg));
+
+  const clampedQuatTan = (left: Quat, mid: Quat, right: Quat, dl: number, dr: number, hasL: boolean, hasR: boolean): Quat => {
+    if (!hasL || !hasR) return [0, 0, 0, 0];
+    return [
+      computeAutoClampedSlope(-dl, left[0], 0, mid[0], dr, right[0]) * dt1,
+      computeAutoClampedSlope(-dl, left[1], 0, mid[1], dr, right[1]) * dt1,
+      computeAutoClampedSlope(-dl, left[2], 0, mid[2], dr, right[2]) * dt1,
+      computeAutoClampedSlope(-dl, left[3], 0, mid[3], dr, right[3]) * dt1,
+    ];
+  };
+
+  const mq1 = clampedQuatTan(q0, q1, q2, dt0, dt1, hasPrev, true);
+  const mq2 = clampedQuatTan(q1, q2, q3, dt1, dt2, true, hasNext);
+  const rotDeg = eulerXYZDegFromQuat(hermiteQuat(q1, mq1, q2, mq2, t));
+  return { pos, rotDeg };
+}
+
+/**
+ * Resolves effective In and Out 2D Bezier handles for a single keyframe & axis.
+ * Used identically by both runtime kinematic sampling and the Graph Editor UI.
+ */
+export function resolveKeyframeTangentHandles(
+  sorted: Keyframe[],
+  idx: number,
+  channel: "rot" | "pos",
+  axisIdx: 0 | 1 | 2,
+  loop: boolean,
+  durationFrames: number
+): { inHandle: BezierHandle2D; outHandle: BezierHandle2D; mode: TangentMode } {
+  const n = sorted.length;
+  const cur = sorted[idx];
+  const hasPrev = loop || idx > 0;
+  const hasNext = loop || idx + 1 < n;
+  const prev = hasPrev ? sorted[(idx - 1 + n) % n] : cur;
+  const next = hasNext ? sorted[(idx + 1) % n] : cur;
+
+  const dtPrev = hasPrev
+    ? Math.max(1e-3, cur.frame >= prev.frame ? cur.frame - prev.frame : durationFrames - prev.frame + cur.frame)
+    : 6;
+  const dtNext = hasNext
+    ? Math.max(1e-3, next.frame >= cur.frame ? next.frame - cur.frame : durationFrames - cur.frame + next.frame)
+    : 6;
+
+  const readVal = (k: Keyframe): number => (channel === "rot" ? k.rotDeg[axisIdx] : (k.pos?.[axisIdx] ?? 0));
+  const vPrev = readVal(prev);
+  const vCur = readVal(cur);
+  const vNext = readVal(next);
+
+  const tanCfg: ChannelTangents | undefined = channel === "rot" ? cur.rotTangents : cur.posTangents;
+  const mode: TangentMode = tanCfg?.mode ?? "auto_clamped";
+
+  const customIn = tanCfg?.in?.[axisIdx];
+  const customOut = tanCfg?.out?.[axisIdx];
+
+  if (mode === "vector") {
+    return {
+      mode,
+      inHandle: { dt: -dtPrev / 3, dv: hasPrev ? (vPrev - vCur) / 3 : 0 },
+      outHandle: { dt: dtNext / 3, dv: hasNext ? (vNext - vCur) / 3 : 0 },
+    };
+  }
+
+  if (mode === "auto_clamped" || (!customIn && !customOut && mode !== "free" && mode !== "aligned")) {
+    const slope = hasPrev && hasNext ? computeAutoClampedSlope(-dtPrev, vPrev, 0, vCur, dtNext, vNext) : 0;
+    return {
+      mode,
+      inHandle: { dt: -dtPrev / 3, dv: slope * (-dtPrev / 3) },
+      outHandle: { dt: dtNext / 3, dv: slope * (dtNext / 3) },
+    };
+  }
+
+  // aligned / free: honor authored handles and auto-fill missing opposite side cleanly,
+  // clamping custom dt within 90% of neighboring span so inserting mid-span keys never shoots wild arcs
+  const defaultSlope = hasPrev && hasNext ? computeAutoClampedSlope(-dtPrev, vPrev, 0, vCur, dtNext, vNext) : 0;
+  let inH: BezierHandle2D;
+  if (customIn) {
+    const origDt = Math.min(-0.01, customIn.dt);
+    const clampedDt = hasPrev ? Math.max(-dtPrev * 0.9, origDt) : origDt;
+    const clampedDv = Math.abs(origDt - clampedDt) > 1e-6 ? customIn.dv * (clampedDt / origDt) : customIn.dv;
+    inH = { dt: clampedDt, dv: clampedDv };
+  } else {
+    inH = { dt: -dtPrev / 3, dv: defaultSlope * (-dtPrev / 3) };
+  }
+
+  let outH: BezierHandle2D;
+  if (customOut) {
+    const origDt = Math.max(0.01, customOut.dt);
+    const clampedDt = hasNext ? Math.min(dtNext * 0.9, origDt) : origDt;
+    const clampedDv = Math.abs(origDt - clampedDt) > 1e-6 ? customOut.dv * (clampedDt / origDt) : customOut.dv;
+    outH = { dt: clampedDt, dv: clampedDv };
+  } else {
+    outH = { dt: dtNext / 3, dv: defaultSlope * (dtNext / 3) };
+  }
+
+  if (mode === "aligned") {
+    if (customOut && !customIn) {
+      const slope = outH.dv / Math.max(0.01, outH.dt);
+      inH = { dt: -dtPrev / 3, dv: slope * (-dtPrev / 3) };
+    } else if (customIn && !customOut) {
+      const slope = inH.dv / Math.min(-0.01, inH.dt);
+      outH = { dt: dtNext / 3, dv: slope * (dtNext / 3) };
+    }
+  }
+
+  return { mode, inHandle: inH, outHandle: outH };
+}
+
+function sampleBezierSegment(
+  sorted: Keyframe[],
+  idxA: number,
+  idxB: number,
+  x0: number,
+  x3: number,
+  xTarget: number,
+  loop: boolean,
+  durationFrames: number
+): JointTransformValue {
+  const a = sorted[idxA];
+  const b = sorted[idxB];
+  const pos: Vec3 = [0, 0, 0];
+  const rotDeg: Vec3 = [0, 0, 0];
+
+  const aPos = a.pos ?? [0, 0, 0];
+  const bPos = b.pos ?? [0, 0, 0];
+  const maxAxisDelta = Math.max(
+    Math.abs(b.rotDeg[0] - a.rotDeg[0]),
+    Math.abs(b.rotDeg[1] - a.rotDeg[1]),
+    Math.abs(b.rotDeg[2] - a.rotDeg[2])
+  );
+  const bRotSafe: Vec3 = maxAxisDelta > 270 ? unwrapEulerNear(b.rotDeg, a.rotDeg) : b.rotDeg;
+
+  for (let axis = 0 as 0 | 1 | 2; axis < 3; axis = (axis + 1) as 0 | 1 | 2) {
+    const tARot = resolveKeyframeTangentHandles(sorted, idxA, "rot", axis, loop, durationFrames);
+    const tBRot = resolveKeyframeTangentHandles(sorted, idxB, "rot", axis, loop, durationFrames);
+    rotDeg[axis] = evaluateCubicBezierAtX(
+      x0,
+      a.rotDeg[axis],
+      x0 + tARot.outHandle.dt,
+      a.rotDeg[axis] + tARot.outHandle.dv,
+      x3 + tBRot.inHandle.dt,
+      bRotSafe[axis] + tBRot.inHandle.dv,
+      x3,
+      bRotSafe[axis],
+      xTarget
+    );
+
+    const tAPos = resolveKeyframeTangentHandles(sorted, idxA, "pos", axis, loop, durationFrames);
+    const tBPos = resolveKeyframeTangentHandles(sorted, idxB, "pos", axis, loop, durationFrames);
+    pos[axis] = evaluateCubicBezierAtX(
+      x0,
+      aPos[axis],
+      x0 + tAPos.outHandle.dt,
+      aPos[axis] + tAPos.outHandle.dv,
+      x3 + tBPos.inHandle.dt,
+      bPos[axis] + tBPos.inHandle.dv,
+      x3,
+      bPos[axis],
+      xTarget
+    );
+  }
+
+  return { pos, rotDeg };
+}
+
+function usesBezierSegment(_a: Keyframe, b: Keyframe): boolean {
+  return b.easing === "Bezier";
+}
+
+export function sampleTrackAtFrame(
+  keyframes: Keyframe[] | undefined,
+  frame: number,
+  durationFrames: number,
+  loop: boolean
+): JointTransformValue {
+  if (!keyframes || keyframes.length === 0) {
+    return { pos: [0, 0, 0], rotDeg: [0, 0, 0] };
+  }
+  const sorted = sortKeyframes(keyframes);
+  let f = frame;
+  if (loop && durationFrames > 0) {
+    f = ((frame % durationFrames) + durationFrames) % durationFrames;
+  } else {
+    f = Math.max(0, Math.min(durationFrames, frame));
+  }
+
+  if (sorted.length === 1) {
+    const k = sorted[0];
+    return { pos: k.pos ? [...k.pos] : [0, 0, 0], rotDeg: [...k.rotDeg] };
+  }
+
+  const lastIdx = sorted.length - 1;
+  const last = sorted[lastIdx];
+
+  if (f < sorted[0].frame) {
+    if (loop && durationFrames > last.frame) {
+      const span = durationFrames - last.frame + sorted[0].frame;
+      if (span > 0) {
+        const rawAlpha = (f + durationFrames - last.frame) / span;
+        if (usesBezierSegment(last, sorted[0])) {
+          return sampleBezierSegment(sorted, lastIdx, 0, 0, span, f + durationFrames - last.frame, true, durationFrames);
+        }
+        if (sorted[0].easing === "Spline") {
+          return sampleSplineSegment(sorted, lastIdx, rawAlpha, true, durationFrames);
+        }
+        const alpha = evaluateEasing(sorted[0].easing, sorted[0].direction, rawAlpha);
+        const pos = lerp3(last.pos ?? [0, 0, 0], sorted[0].pos ?? [0, 0, 0], alpha);
+        const rotDeg = interpolateSegmentRotDeg(last.rotDeg, sorted[0].rotDeg, alpha);
+        return { pos, rotDeg };
+      }
+    }
+    const k = sorted[0];
+    return { pos: k.pos ? [...k.pos] : [0, 0, 0], rotDeg: [...k.rotDeg] };
+  }
+
+  if (f >= last.frame) {
+    if (loop && durationFrames > last.frame && sorted[0].frame < last.frame) {
+      // Smoothly loop from last keyframe across boundary to sorted[0]
+      const span = durationFrames - last.frame + sorted[0].frame;
+      if (span > 0) {
+        const rawAlpha = (f - last.frame) / span;
+        if (usesBezierSegment(last, sorted[0])) {
+          return sampleBezierSegment(sorted, lastIdx, 0, last.frame, last.frame + span, f, true, durationFrames);
+        }
+        if (sorted[0].easing === "Spline") {
+          return sampleSplineSegment(sorted, lastIdx, rawAlpha, true, durationFrames);
+        }
+        const alpha = evaluateEasing(sorted[0].easing, sorted[0].direction, rawAlpha);
+        const pos = lerp3(last.pos ?? [0, 0, 0], sorted[0].pos ?? [0, 0, 0], alpha);
+        const rotDeg = interpolateSegmentRotDeg(last.rotDeg, sorted[0].rotDeg, alpha);
+        return { pos, rotDeg };
+      }
+    }
+    return { pos: last.pos ? [...last.pos] : [0, 0, 0], rotDeg: [...last.rotDeg] };
+  }
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (f >= a.frame && f <= b.frame) {
+      const span = b.frame - a.frame;
+      if (span <= 1e-6 || f === b.frame) {
+        return { pos: b.pos ? [...b.pos] : [0, 0, 0], rotDeg: [...b.rotDeg] };
+      }
+      if (f === a.frame) {
+        return { pos: a.pos ? [...a.pos] : [0, 0, 0], rotDeg: [...a.rotDeg] };
+      }
+      const rawAlpha = (f - a.frame) / span;
+      if (usesBezierSegment(a, b)) {
+        return sampleBezierSegment(sorted, i, i + 1, a.frame, b.frame, f, loop, durationFrames);
+      }
+      if (b.easing === "Spline") {
+        return sampleSplineSegment(sorted, i, rawAlpha, loop, durationFrames);
+      }
+      const alpha = evaluateEasing(b.easing, b.direction, rawAlpha);
+      const pos = lerp3(a.pos ?? [0, 0, 0], b.pos ?? [0, 0, 0], alpha);
+      const rotDeg = interpolateSegmentRotDeg(a.rotDeg, b.rotDeg, alpha);
+      return { pos, rotDeg };
+    }
+  }
+  return { pos: last.pos ? [...last.pos] : [0, 0, 0], rotDeg: [...last.rotDeg] };
+}
+
+function wrapAngleNear(angleDeg: number, refDeg: number): number {
+  const diff = ((((angleDeg - refDeg + 180) % 360) + 360) % 360) - 180;
+  return refDeg + diff;
+}
+
+/**
+ * Unwraps intrinsic XYZ Euler degrees onto the branch closest to `refDeg` (checking
+ * both direct 360° wrapping and the exact XYZ gimbal dual `(x+180, 180-y, z+180)`),
+ * eliminating +/-360° sawtooth jumps between keyframes in Curve Editor and samplers.
+ */
+export function unwrapEulerNear(rawDeg: Vec3, refDeg: Vec3): Vec3 {
+  const candA: Vec3 = [
+    wrapAngleNear(rawDeg[0], refDeg[0]),
+    wrapAngleNear(rawDeg[1], refDeg[1]),
+    wrapAngleNear(rawDeg[2], refDeg[2]),
+  ];
+  const candB: Vec3 = [
+    wrapAngleNear(rawDeg[0] + 180, refDeg[0]),
+    wrapAngleNear(180 - rawDeg[1], refDeg[1]),
+    wrapAngleNear(rawDeg[2] + 180, refDeg[2]),
+  ];
+  const distSqA =
+    (candA[0] - refDeg[0]) ** 2 + (candA[1] - refDeg[1]) ** 2 + (candA[2] - refDeg[2]) ** 2;
+  const distSqB =
+    (candB[0] - refDeg[0]) ** 2 + (candB[1] - refDeg[1]) ** 2 + (candB[2] - refDeg[2]) ** 2;
+  return distSqB < distSqA ? candB : candA;
+}
+
+/**
+ * Interpolates a rotation segment cleanly: honors shortest-path quaternion SLERP for normal
+ * rotations (<= 175° per axis) and legacy wrap seams (> 270°), while routing intentional
+ * wide swings (e.g. -50° -> +139° arm sweeps) smoothly via two-half SLERP through the
+ * authored Euler midpoint instead of flipping backward over the character's head.
+ */
+function interpolateSegmentRotDeg(aRot: Vec3, bRot: Vec3, alpha: number): Vec3 {
+  const qa = quatFromEulerXYZDeg(aRot);
+  const qb = quatFromEulerXYZDeg(bRot);
+  const eulerTarget = lerp3(aRot, bRot, alpha);
+  const maxAxisDelta = Math.max(
+    Math.abs(bRot[0] - aRot[0]),
+    Math.abs(bRot[1] - aRot[1]),
+    Math.abs(bRot[2] - aRot[2])
+  );
+
+  if (maxAxisDelta > 175 && maxAxisDelta <= 270) {
+    const qMidShort = quatSlerpSafe(qa, qb, 0.5);
+    const qMidEuler = quatFromEulerXYZDeg(lerp3(aRot, bRot, 0.5));
+    const midDot = Math.abs(
+      qMidShort[0] * qMidEuler[0] +
+        qMidShort[1] * qMidEuler[1] +
+        qMidShort[2] * qMidEuler[2] +
+        qMidShort[3] * qMidEuler[3]
+    );
+    if (midDot < 0.5) {
+      const clampedA = Math.max(0, Math.min(1, alpha));
+      const q =
+        clampedA <= 0.5
+          ? quatSlerpSafe(qa, qMidEuler, clampedA * 2)
+          : quatSlerpSafe(qMidEuler, qb, (clampedA - 0.5) * 2);
+      return unwrapEulerNear(eulerXYZDegFromQuat(q), eulerTarget);
+    }
+  }
+
+  return unwrapEulerNear(eulerXYZDegFromQuat(quatSlerpSafe(qa, qb, alpha)), eulerTarget);
+}
+
+function quatSlerpSafe(a: Quat, b: Quat, t: number): Quat {
+  // Handle overshoot smoothly when Back/Elastic pushes t < 0 or t > 1
+  if (t >= 0 && t <= 1) {
+    let [bx, by, bz, bw] = b;
+    let cos = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+    if (cos < 0) {
+      cos = -cos;
+      bx = -bx;
+      by = -by;
+      bz = -bz;
+      bw = -bw;
+    }
+    if (cos > 0.9995) {
+      const rx = a[0] + (bx - a[0]) * t;
+      const ry = a[1] + (by - a[1]) * t;
+      const rz = a[2] + (bz - a[2]) * t;
+      const rw = a[3] + (bw - a[3]) * t;
+      const l = Math.hypot(rx, ry, rz, rw) || 1;
+      return [rx / l, ry / l, rz / l, rw / l];
+    }
+    const theta0 = Math.acos(Math.max(-1, Math.min(1, cos)));
+    const theta = theta0 * t;
+    const sinTheta = Math.sin(theta);
+    const sinTheta0 = Math.sin(theta0);
+    const s0 = Math.cos(theta) - (cos * sinTheta) / sinTheta0;
+    const s1 = sinTheta / sinTheta0;
+    return [a[0] * s0 + bx * s1, a[1] * s0 + by * s1, a[2] * s0 + bz * s1, a[3] * s0 + bw * s1];
+  }
+  // Extrapolated slerp for Back/Elastic overshoot
+  let [bx, by, bz, bw] = b;
+  let cos = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+  if (cos < 0) {
+    cos = -cos;
+    bx = -bx;
+    by = -by;
+    bz = -bz;
+    bw = -bw;
+  }
+  const theta0 = Math.acos(Math.max(-1, Math.min(1, cos)));
+  if (theta0 < 1e-4) return b;
+  const theta = theta0 * t;
+  const s0 = Math.sin(theta0 - theta) / Math.sin(theta0);
+  const s1 = Math.sin(theta) / Math.sin(theta0);
+  const rx = a[0] * s0 + bx * s1;
+  const ry = a[1] * s0 + by * s1;
+  const rz = a[2] * s0 + bz * s1;
+  const rw = a[3] * s0 + bw * s1;
+  const l = Math.hypot(rx, ry, rz, rw) || 1;
+  return [rx / l, ry / l, rz / l, rw / l];
+}
+
+function evaluateRawClipPose(clip: RigClip, frame: number): PoseValues {
+  const pose = createRestPose();
+  for (const name of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[name];
+    if (kfs && kfs.length > 0) {
+      pose[name] = sampleTrackAtFrame(kfs, frame, clip.durationFrames, clip.loop);
+    }
+  }
+  return pose;
+}
+
+export function evaluateClipPose(clip: RigClip, frame: number): PoseValues {
+  let pose = evaluateRawClipPose(clip, frame);
+  const f =
+    clip.loop && clip.durationFrames > 0
+      ? ((frame % clip.durationFrames) + clip.durationFrames) % clip.durationFrames
+      : Math.max(0, Math.min(clip.durationFrames, frame));
+
+  for (const j of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[j];
+    if (!kfs || kfs.length < 2) continue;
+    const sorted = sortKeyframes(kfs);
+    let segA: Keyframe | null = null;
+    let segB: Keyframe | null = null;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      if (f > sorted[i].frame && f < sorted[i + 1].frame) {
+        segA = sorted[i];
+        segB = sorted[i + 1];
+        break;
+      }
+    }
+    if (!segA || !segB) continue;
+    if (segB.pathMode !== "straight" && segB.pathMode !== "curved") continue;
+
+    const rawAlpha = (f - segA.frame) / Math.max(1e-5, segB.frame - segA.frame);
+    const curveStyle = segB.easing === "Bezier" || segB.easing === "Spline" ? "Cubic" : segB.easing;
+    const alpha = evaluateEasing(curveStyle, segB.direction, rawAlpha);
+
+    const fkA = evaluateFK(evaluateRawClipPose(clip, segA.frame));
+    const fkB = evaluateFK(evaluateRawClipPose(clip, segB.frame));
+    const ptA = j === "Torso" || j === "HumanoidRootPart" ? fkA[j].center : fkA[j].tipWorld;
+    const ptB = j === "Torso" || j === "HumanoidRootPart" ? fkB[j].center : fkB[j].tipWorld;
+    const straightPt = lerp3(ptA, ptB, alpha);
+
+    let desiredWorld = straightPt;
+    if (segB.pathMode === "curved") {
+      const fkNow = evaluateFK(pose);
+      const torsoRight = norm3(quatRotateVec3(fkNow.Torso.rotationQuat, [1, 0, 0]));
+      const torsoFwd = fkNow.Torso.forward;
+      const dir = segB.arcDirection ?? "auto";
+      let bendDir: Vec3;
+      switch (dir) {
+        case "up":
+          bendDir = [0, 1, 0];
+          break;
+        case "down":
+          bendDir = [0, -1, 0];
+          break;
+        case "right":
+          bendDir = torsoRight;
+          break;
+        case "left":
+          bendDir = scale3(torsoRight, -1);
+          break;
+        case "out":
+          bendDir = torsoFwd;
+          break;
+        case "in":
+          bendDir = scale3(torsoFwd, -1);
+          break;
+        default:
+          bendDir =
+            j === "Right Arm"
+              ? norm3(add3(torsoRight, [0, 0.55, 0]))
+              : j === "Left Arm"
+                ? norm3(add3(scale3(torsoRight, -1), [0, 0.55, 0]))
+                : [0, 1, 0];
+          break;
+      }
+      const arcWeight = Math.sin(Math.PI * Math.max(0, Math.min(1, alpha)));
+      const amp = Math.max(0.05, Math.min(2.5, segB.arcAmount ?? 0.75));
+      desiredWorld = add3(straightPt, scale3(bendDir, amp * arcWeight));
+    }
+
+    pose = solveJointTrajectoryTarget(pose, j, desiredWorld, { floorLock: false, maxLimbStretch: 1.45 });
+  }
+  return pose;
+}
+
+/** Exact Roblox R6 Motor6D Forward Kinematics matching CharacterRig.luau and AnimationController.luau */
+export function evaluateFK(pose: PoseValues): Record<JointName, EvaluatedPart> {
+  const out = {} as Record<JointName, EvaluatedPart>;
+
+  const rootVal = pose.HumanoidRootPart;
+  const rootPos: Vec3 = [rootVal.pos[0], R6_REST_ROOT_Y + rootVal.pos[1], rootVal.pos[2]];
+  const rootQuat = quatFromEulerXYZDeg(rootVal.rotDeg);
+  out.HumanoidRootPart = buildPart("HumanoidRootPart", rootPos, rootQuat);
+
+  for (const name of R6_HIERARCHY_ORDER) {
+    if (name === "HumanoidRootPart") continue;
+    const desc = R6_JOINTS[name];
+    const parent = out[desc.parent!];
+    const jVal = pose[name];
+    const localRot = quatFromEulerXYZDeg(jVal.rotDeg);
+    const partRot = quatMul(parent.rotationQuat, localRot);
+    const p0WithOffset = add3(desc.p0, jVal.pos);
+    const worldAnchor = add3(parent.center, quatRotateVec3(parent.rotationQuat, p0WithOffset));
+    const partCenter = sub3(worldAnchor, quatRotateVec3(partRot, desc.p1));
+    out[name] = buildPart(name, partCenter, partRot);
+  }
+
+  return out;
+}
+
+function buildPart(name: JointName, center: Vec3, rotationQuat: Quat): EvaluatedPart {
+  const desc = R6_JOINTS[name];
+  const right = quatRotateVec3(rotationQuat, [1, 0, 0]);
+  const up = quatRotateVec3(rotationQuat, [0, 1, 0]);
+  const forward = quatRotateVec3(rotationQuat, [0, 0, -1]);
+  const baseWorld = add3(center, quatRotateVec3(rotationQuat, desc.baseOffsetLocal));
+  const tipWorld = add3(center, quatRotateVec3(rotationQuat, desc.tipOffsetLocal));
+  const hx = desc.size[0] * 0.5;
+  const hy = desc.size[1] * 0.5;
+  const hz = desc.size[2] * 0.5;
+  const extentY = Math.abs(right[1]) * hx + Math.abs(up[1]) * hy + Math.abs(forward[1]) * hz;
+
+  return {
+    name,
+    parent: desc.parent,
+    motorName: desc.motorName,
+    center,
+    rotationQuat,
+    forward,
+    up,
+    right,
+    baseWorld,
+    tipWorld,
+    size: desc.size,
+    minY: center[1] - extentY,
+    maxY: center[1] + extentY,
+  };
+}
+
+function quatFromBasis(right: Vec3, up: Vec3, back: Vec3): Quat {
+  const m00 = right[0], m01 = up[0], m02 = back[0];
+  const m10 = right[1], m11 = up[1], m12 = back[1];
+  const m20 = right[2], m21 = up[2], m22 = back[2];
+  const trace = m00 + m11 + m22;
+  if (trace > 0) {
+    const s = 0.5 / Math.sqrt(trace + 1);
+    return quatNorm([(m21 - m12) * s, (m02 - m20) * s, (m10 - m01) * s, 0.25 / s]);
+  }
+  if (m00 > m11 && m00 > m22) {
+    const s = 2 * Math.sqrt(1 + m00 - m11 - m22);
+    return quatNorm([0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]);
+  }
+  if (m11 > m22) {
+    const s = 2 * Math.sqrt(1 + m11 - m00 - m22);
+    return quatNorm([(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]);
+  }
+  const s = 2 * Math.sqrt(1 + m22 - m00 - m11);
+  return quatNorm([(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]);
+}
+
+/** Analytical R6 aim solver: points a limb's centerline (-Y) cleanly toward `worldTarget`, with optional pole forward hint and axial twist. */
+export function solveLimbAim(
+  pose: PoseValues,
+  limb: LimbJoint,
+  worldTarget: Vec3,
+  twistDeg = 0,
+  poleForwardWorld?: Vec3
+): Vec3 {
+  const fk = evaluateFK(pose);
+  const torso = fk.Torso;
+  const desc = R6_JOINTS[limb];
+  // Limb top-center aligned with shoulder/hip height rather than inner torso edge for natural reach
+  const limbPivotLocalInTorso = add3(desc.p0, [-desc.p1[0], 0, -desc.p1[2]]);
+  const pivotWorld = add3(torso.center, quatRotateVec3(torso.rotationQuat, limbPivotLocalInTorso));
+  const dirWorld = norm3(sub3(worldTarget, pivotWorld));
+
+  let worldRot: Quat;
+  if (poleForwardWorld) {
+    const up = scale3(dirWorld, -1);
+    let orthoFwd = sub3(poleForwardWorld, scale3(up, dot3(poleForwardWorld, up)));
+    if (len3(orthoFwd) < 1e-4) {
+      const fallback: Vec3 = Math.abs(up[2]) < 0.9 ? [0, 0, -1] : [0, 1, 0];
+      orthoFwd = sub3(fallback, scale3(up, dot3(fallback, up)));
+    }
+    const fwd = norm3(orthoFwd);
+    const back = scale3(fwd, -1);
+    const right = norm3(cross3(up, back));
+    worldRot = quatFromBasis(right, up, back);
+  } else {
+    worldRot = quatFromUnitVectors([0, -1, 0], dirWorld);
+  }
+
+  if (Math.abs(twistDeg) > 1e-4) {
+    worldRot = quatMul(quatFromAxisAngle(dirWorld, twistDeg * DEG2RAD), worldRot);
+  }
+  const localRot = quatMul(quatConjugate(torso.rotationQuat), worldRot);
+  return round3(eulerXYZDegFromQuat(localRot), 2);
+}
+
+/** Rotates Neck so Head points forward (-Z) toward `worldTarget`. */
+export function solveHeadLookAt(pose: PoseValues, worldTarget: Vec3): Vec3 {
+  const fk = evaluateFK(pose);
+  const torso = fk.Torso;
+  const head = fk.Head;
+  const dir = norm3(sub3(worldTarget, head.center));
+  const yawWorld = Math.atan2(-dir[0], -dir[2]);
+  const horiz = Math.hypot(dir[0], dir[2]);
+  const pitchWorld = Math.atan2(dir[1], Math.max(1e-5, horiz));
+  const desiredWorld = quatFromEulerXYZDeg([(pitchWorld * 180) / Math.PI, (yawWorld * 180) / Math.PI, 0]);
+  const localRot = quatMul(quatConjugate(torso.rotationQuat), desiredWorld);
+  return round3(eulerXYZDegFromQuat(localRot), 2);
+}
+
+/** Shifts Torso (RootJoint, Roblox-native) or HumanoidRootPart Y so the chosen stance foot sits cleanly at floorY. */
+export function solvePlantFeet(
+  pose: PoseValues,
+  mode: "none" | "lowest" | "left" | "right" | "both",
+  floorY = 0,
+  plantTarget: "Torso" | "HumanoidRootPart" = "Torso"
+): PoseValues {
+  if (mode === "none") return pose;
+  const next = clonePose(pose);
+  const fk = evaluateFK(next);
+  let footY: number;
+  if (mode === "left") {
+    footY = fk["Left Leg"].minY;
+  } else if (mode === "right") {
+    footY = fk["Right Leg"].minY;
+  } else {
+    footY = Math.min(fk["Left Leg"].minY, fk["Right Leg"].minY);
+  }
+  const deltaY = floorY - footY;
+  next[plantTarget].pos[1] = Math.round((next[plantTarget].pos[1] + deltaY) * 1000) / 1000;
+  return next;
+}
+
+function roundScalar(n: number, decimals = 3): number {
+  const f = Math.pow(10, decimals);
+  return Math.round(n * f) / f;
+}
+
+function safeRestSpreadX(footX: number, leg: "Left Leg" | "Right Leg", torsoCenterX: number): number {
+  const side = leg === "Left Leg" ? -1 : 1;
+  const rel = side * (footX - torsoCenterX);
+  return rel > 0.42 && rel < 0.54 ? torsoCenterX + side * 0.54 : footX;
+}
+
+/** Shifts Torso local XZ so torso tilt/roll pivots around the waist [0, -1, 0] instead of torso center. */
+export function applyWaistPivotCompensation(pose: PoseValues): PoseValues {
+  const next = clonePose(pose);
+  const torsoQuat = quatFromEulerXYZDeg(next.Torso.rotDeg);
+  const pelvisOffset = quatRotateVec3(torsoQuat, [0, -1, 0]);
+  next.Torso.pos[0] = roundScalar(next.Torso.pos[0] - pelvisOffset[0], 3);
+  next.Torso.pos[2] = roundScalar(next.Torso.pos[2] - pelvisOffset[2], 3);
+  return next;
+}
+
+/**
+ * Simulates a bent R6 knee on a solid leg block by tilting the thigh forward (-X world)
+ * while aligning the foot sole/heel minY onto floorY (or footWorld[1]) without raising Torso.
+ */
+export function solveKneeBentFoot(
+  pose: PoseValues,
+  leg: "Left Leg" | "Right Leg",
+  footWorld: Vec3,
+  kneeBendDeg: number,
+  floorY?: number,
+  yawDeg = 0
+): PoseValues {
+  const next = clonePose(pose);
+  const fkTorso = evaluateFK(next).Torso;
+  const targetSurfaceY = floorY ?? footWorld[1];
+
+  const bend = clampRange(kneeBendDeg, -45, 65);
+  const worldYawQuat = quatFromEulerXYZDeg([0, yawDeg, 0]);
+  const worldPitchQuat = quatFromEulerXYZDeg([-bend, 0, 0]);
+  const legWorldQuat = quatNorm(quatMul(worldYawQuat, worldPitchQuat));
+  const legLocalQuat = quatNorm(quatMul(quatConjugate(fkTorso.rotationQuat), legWorldQuat));
+
+  next[leg].rotDeg = eulerXYZDegFromQuat(legLocalQuat).map((v) => roundScalar(v, 2)) as Vec3;
+  next[leg].pos = [0, 0, 0];
+
+  const baseEval = evaluateFK(next)[leg];
+  const baseTip = baseEval.tipWorld;
+  const heelOverhangY = baseTip[1] - baseEval.minY;
+  const targetFoot: Vec3 = [footWorld[0], targetSurfaceY + heelOverhangY, footWorld[2]];
+
+  const probe = (axis: 0 | 1 | 2): Vec3 => {
+    const p = clonePose(next);
+    p[leg].pos = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0];
+    return sub3(evaluateFK(p)[leg].tipWorld, baseTip);
+  };
+
+  const colX = probe(0);
+  const colY = probe(1);
+  const colZ = probe(2);
+  const delta = sub3(targetFoot, baseTip);
+
+  next[leg].pos = [
+    roundScalar(dot3(delta, colX), 3),
+    roundScalar(dot3(delta, colY), 3),
+    roundScalar(dot3(delta, colZ), 3),
+  ];
+  return next;
+}
+
+/** Counter-rotates hips so selected stance foot soles lock onto target XZ ground anchors without skating. */
+export function solvePinFeet(
+  pose: PoseValues,
+  mode: "none" | "left" | "right" | "both",
+  anchors: { left?: Vec3; right?: Vec3 },
+  floorY = 0,
+  plantTarget: "Torso" | "HumanoidRootPart" = "Torso",
+  options?: {
+    preserveTorsoDrop?: boolean;
+    leftKneeBendDeg?: number;
+    rightKneeBendDeg?: number;
+  }
+): PoseValues {
+  if (mode === "none") return pose;
+  let next = clonePose(pose);
+  const fk = evaluateFK(next);
+
+  const hasCustomKnee =
+    Boolean(options?.preserveTorsoDrop) ||
+    typeof options?.leftKneeBendDeg === "number" ||
+    typeof options?.rightKneeBendDeg === "number";
+
+  if (hasCustomKnee) {
+    const torsoDrop = Math.max(0, 3 - (fk.Torso.center[1] - floorY));
+    const autoBend = torsoDrop > 0.04 ? clampRange(torsoDrop * 65, 8, 28) : 0;
+    const leftBend = typeof options?.leftKneeBendDeg === "number" ? options.leftKneeBendDeg : autoBend;
+    const rightBend = typeof options?.rightKneeBendDeg === "number" ? options.rightKneeBendDeg : autoBend;
+
+    if (mode === "left" || mode === "both") {
+      const a = anchors.left ?? fk["Left Leg"].tipWorld;
+      const safeX = anchors.left ? a[0] : safeRestSpreadX(a[0], "Left Leg", fk.Torso.center[0]);
+      next = solveKneeBentFoot(next, "Left Leg", [safeX, floorY, a[2]], leftBend, floorY);
+    }
+    if (mode === "right" || mode === "both") {
+      const a = anchors.right ?? fk["Right Leg"].tipWorld;
+      const safeX = anchors.right ? a[0] : safeRestSpreadX(a[0], "Right Leg", fk.Torso.center[0]);
+      next = solveKneeBentFoot(next, "Right Leg", [safeX, floorY, a[2]], rightBend, floorY);
+    }
+    return next;
+  }
+
+  const kneePole = fk.Torso.forward;
+
+  if (mode === "left" || mode === "both") {
+    const a = anchors.left ?? fk["Left Leg"].tipWorld;
+    next["Left Leg"].rotDeg = solveLimbAim(next, "Left Leg", [a[0], floorY, a[2]], 0, kneePole);
+  }
+  if (mode === "right" || mode === "both") {
+    const a = anchors.right ?? fk["Right Leg"].tipWorld;
+    next["Right Leg"].rotDeg = solveLimbAim(next, "Right Leg", [a[0], floorY, a[2]], 0, kneePole);
+  }
+  return solvePlantFeet(next, mode, floorY, plantTarget);
+}
+
+/** Mirrors a Pose Left <-> Right cleanly while preserving anatomical yaw/roll handedness. */
+export function mirrorPoseLR(pose: PoseValues): PoseValues {
+  const m = clonePose(pose);
+  const mirrorVec = (v: Vec3): Vec3 => [-v[0], v[1], v[2]];
+  const mirrorRot = (r: Vec3): Vec3 => [r[0], -r[1], -r[2]];
+
+  m.HumanoidRootPart.pos = mirrorVec(pose.HumanoidRootPart.pos);
+  m.HumanoidRootPart.rotDeg = mirrorRot(pose.HumanoidRootPart.rotDeg);
+  m.Torso.pos = mirrorVec(pose.Torso.pos);
+  m.Torso.rotDeg = mirrorRot(pose.Torso.rotDeg);
+  m.Head.pos = mirrorVec(pose.Head.pos);
+  m.Head.rotDeg = mirrorRot(pose.Head.rotDeg);
+
+  m["Left Arm"] = { pos: mirrorVec(pose["Right Arm"].pos), rotDeg: mirrorRot(pose["Right Arm"].rotDeg) };
+  m["Right Arm"] = { pos: mirrorVec(pose["Left Arm"].pos), rotDeg: mirrorRot(pose["Left Arm"].rotDeg) };
+  m["Left Leg"] = { pos: mirrorVec(pose["Right Leg"].pos), rotDeg: mirrorRot(pose["Right Leg"].rotDeg) };
+  m["Right Leg"] = { pos: mirrorVec(pose["Left Leg"].pos), rotDeg: mirrorRot(pose["Left Leg"].rotDeg) };
+  return m;
+}
+
+export function mirrorClipLR(clip: RigClip): RigClip {
+  const mirrorPos = (v?: Vec3): Vec3 | undefined => (v ? [-v[0], v[1], v[2]] : undefined);
+  const mirrorRot = (r: Vec3): Vec3 => [r[0], -r[1], -r[2]];
+  const mapList = (kfs?: Keyframe[]): Keyframe[] | undefined =>
+    kfs?.map((k) => ({ ...k, pos: mirrorPos(k.pos), rotDeg: mirrorRot(k.rotDeg) }));
+
+  return {
+    ...clip,
+    tracks: {
+      HumanoidRootPart: mapList(clip.tracks.HumanoidRootPart),
+      Torso: mapList(clip.tracks.Torso),
+      Head: mapList(clip.tracks.Head),
+      "Left Arm": mapList(clip.tracks["Right Arm"]),
+      "Right Arm": mapList(clip.tracks["Left Arm"]),
+      "Left Leg": mapList(clip.tracks["Right Leg"]),
+      "Right Leg": mapList(clip.tracks["Left Leg"]),
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/** Detects pairwise OBB overlap depth across R6 limbs, Torso, and Head (excluding upper shoulder ball-joint cap). */
+export function detectSelfCollisions(
+  fk: Record<JointName, EvaluatedPart>,
+  marginInset = 0.04
+): SelfCollisionHit[] {
+  const hits: SelfCollisionHit[] = [];
+  for (const [aName, bName] of R6_SELF_COLLISION_PAIRS) {
+    const a = fk[aName];
+    const b = fk[bName];
+
+    let aCenter = a.center;
+    let aHalfY = Math.max(0.05, a.size[1] * 0.5 - marginInset);
+    if (bName === "Torso" && (aName === "Left Arm" || aName === "Right Arm")) {
+      aCenter = add3(a.center, scale3(a.up, -0.3));
+      aHalfY = 0.65;
+    }
+
+    const depth = obbOverlapDepth(
+      {
+        center: aCenter,
+        axes: [a.right, a.up, a.forward],
+        half: [
+          Math.max(0.05, a.size[0] * 0.5 - marginInset),
+          aHalfY,
+          Math.max(0.05, a.size[2] * 0.5 - marginInset),
+        ],
+      },
+      {
+        center: b.center,
+        axes: [b.right, b.up, b.forward],
+        half: [
+          Math.max(0.05, b.size[0] * 0.5 - marginInset),
+          Math.max(0.05, b.size[1] * 0.5 - marginInset),
+          Math.max(0.05, b.size[2] * 0.5 - marginInset),
+        ],
+      }
+    );
+    if (depth > 0.02) {
+      hits.push({
+        partA: aName,
+        partB: bName,
+        depthStuds: Math.round(depth * 1000) / 1000,
+      });
+    }
+  }
+  return hits;
+}
+
+function clampRange(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function applyKneeTuckOffset(leg: JointTransformValue, amount: number) {
+  const t = clampRange(amount, 0, 1);
+  if (t <= 1e-4) return;
+  if (leg.rotDeg[0] > 12) {
+    leg.pos[1] = roundScalar(leg.pos[1] + 0.48 * t, 3);
+    leg.pos[2] = roundScalar(leg.pos[2] - 0.22 * t, 3);
+    leg.rotDeg[0] = roundScalar(leg.rotDeg[0] + 18 * t, 2);
+  } else {
+    leg.pos[1] = roundScalar(leg.pos[1] + 0.22 * t, 3);
+    leg.pos[2] = roundScalar(leg.pos[2] + 0.12 * t, 3);
+    leg.rotDeg[0] = roundScalar(leg.rotDeg[0] - 22 * t, 2);
+  }
+}
+
+function applyElbowFoldOffset(arm: JointTransformValue, sideSign: -1 | 1, amount: number) {
+  const v = clampRange(amount, -1, 1);
+  if (Math.abs(v) <= 1e-4) return;
+  if (v > 0) {
+    arm.pos[1] = Math.round((arm.pos[1] + 0.30 * v) * 1000) / 1000;
+    arm.pos[2] = Math.round((arm.pos[2] + 0.16 * v) * 1000) / 1000;
+    arm.pos[0] = Math.round((arm.pos[0] + sideSign * 0.14 * v) * 1000) / 1000;
+    arm.rotDeg[2] = Math.round((arm.rotDeg[2] + sideSign * 10 * v) * 100) / 100;
+  } else {
+    const mag = -v;
+    arm.pos[2] = Math.round((arm.pos[2] - 0.55 * mag) * 1000) / 1000;
+    arm.pos[0] = Math.round((arm.pos[0] - sideSign * 0.05 * mag) * 1000) / 1000;
+  }
+}
+
+function resolveArmTorsoClearance(pose: PoseValues) {
+  for (let iter = 0; iter < 10; iter++) {
+    const hits = detectSelfCollisions(evaluateFK(pose)).filter(
+      (h) => (h.partA === "Left Arm" || h.partA === "Right Arm") && (h.partB === "Torso" || h.partB === "Head")
+    );
+    if (hits.length === 0) break;
+    for (const h of hits) {
+      const arm = pose[h.partA];
+      const sideSign = h.partA === "Left Arm" ? -1 : 1;
+      arm.pos[0] = Math.round((arm.pos[0] + sideSign * 0.07) * 1000) / 1000;
+      arm.pos[2] = Math.round((arm.pos[2] - 0.05) * 1000) / 1000;
+      arm.rotDeg[2] = Math.round((arm.rotDeg[2] + sideSign * 4) * 100) / 100;
+    }
+  }
+}
+
+function applyContraTwistOffset(pose: PoseValues, amount: number) {
+  const c = clampRange(amount, -1, 1);
+  if (Math.abs(c) <= 1e-4) return;
+  pose.Torso.rotDeg[1] = Math.round((pose.Torso.rotDeg[1] + 28 * c) * 100) / 100;
+  pose.Torso.rotDeg[2] = Math.round((pose.Torso.rotDeg[2] - 6 * c) * 100) / 100;
+  pose.Head.rotDeg[1] = Math.round((pose.Head.rotDeg[1] - 22 * c) * 100) / 100;
+  pose.Head.rotDeg[2] = Math.round((pose.Head.rotDeg[2] + 5 * c) * 100) / 100;
+  pose["Left Leg"].rotDeg[0] = Math.round((pose["Left Leg"].rotDeg[0] + 10 * c) * 100) / 100;
+  pose["Right Leg"].rotDeg[0] = Math.round((pose["Right Leg"].rotDeg[0] - 10 * c) * 100) / 100;
+  pose["Left Arm"].rotDeg[2] = Math.round((pose["Left Arm"].rotDeg[2] - 4 * c) * 100) / 100;
+  pose["Right Arm"].rotDeg[2] = Math.round((pose["Right Arm"].rotDeg[2] - 4 * c) * 100) / 100;
+}
+
+function applyTorsoBendOffset(pose: PoseValues, amount: number, skipWaistShift = false) {
+  const b = clampRange(amount, -1, 1);
+  if (Math.abs(b) <= 1e-4) return;
+  pose.Torso.rotDeg[0] = roundScalar(pose.Torso.rotDeg[0] - 18 * b, 2);
+  pose.Head.rotDeg[0] = roundScalar(pose.Head.rotDeg[0] + 13 * b, 2);
+  if (!skipWaistShift) {
+    pose.Torso.pos[2] = roundScalar(pose.Torso.pos[2] - 0.14 * b, 3);
+    if (b > 0) {
+      pose.Torso.pos[1] = roundScalar(pose.Torso.pos[1] - 0.06 * b, 3);
+      pose["Left Leg"].pos[1] = roundScalar(pose["Left Leg"].pos[1] + 0.05 * b, 3);
+      pose["Right Leg"].pos[1] = roundScalar(pose["Right Leg"].pos[1] + 0.05 * b, 3);
+    }
+  }
+}
+
+/** Applies R6 stylization techniques (fake knee bend/tuck, elbow fold/piston smear, squash, contra twist, torso bend, waist pivot, shoulder clearance). */
+export function applyR6StyleHelpers(basePose: PoseValues, style: StyleHelperRequest): PoseValues {
+  let next = clonePose(basePose);
+  const preStyleFk = evaluateFK(next);
+  let squashKneeDeg: number | undefined;
+
+  if (typeof style.torsoSquash === "number" && style.torsoSquash > 1e-4) {
+    const s = clampRange(style.torsoSquash, 0, 1);
+    next.Torso.pos[1] = roundScalar(next.Torso.pos[1] - 0.46 * s, 3);
+    next.Torso.rotDeg[0] = roundScalar(next.Torso.rotDeg[0] - 10 * s, 2);
+    squashKneeDeg = 24 * s;
+  }
+  if (typeof style.contraTwist === "number") applyContraTwistOffset(next, style.contraTwist);
+  if (typeof style.torsoBend === "number") applyTorsoBendOffset(next, style.torsoBend, Boolean(style.waistPivot));
+  if (style.waistPivot) next = applyWaistPivotCompensation(next);
+
+  const leftBend = typeof style.leftKneeBendDeg === "number" ? style.leftKneeBendDeg : squashKneeDeg;
+  const rightBend = typeof style.rightKneeBendDeg === "number" ? style.rightKneeBendDeg : squashKneeDeg;
+
+  if (typeof leftBend === "number") {
+    const basePart = preStyleFk["Left Leg"];
+    const safeX = safeRestSpreadX(basePart.tipWorld[0], "Left Leg", preStyleFk.Torso.center[0]);
+    next = solveKneeBentFoot(next, "Left Leg", [safeX, basePart.tipWorld[1], basePart.tipWorld[2]], leftBend, basePart.minY);
+  } else if (typeof style.leftKneeTuck === "number") {
+    applyKneeTuckOffset(next["Left Leg"], style.leftKneeTuck);
+  }
+
+  if (typeof rightBend === "number") {
+    const basePart = preStyleFk["Right Leg"];
+    const safeX = safeRestSpreadX(basePart.tipWorld[0], "Right Leg", preStyleFk.Torso.center[0]);
+    next = solveKneeBentFoot(next, "Right Leg", [safeX, basePart.tipWorld[1], basePart.tipWorld[2]], rightBend, basePart.minY);
+  } else if (typeof style.rightKneeTuck === "number") {
+    applyKneeTuckOffset(next["Right Leg"], style.rightKneeTuck);
+  }
+
+  if (typeof style.leftElbowFold === "number") applyElbowFoldOffset(next["Left Arm"], -1, style.leftElbowFold);
+  if (typeof style.rightElbowFold === "number") applyElbowFoldOffset(next["Right Arm"], 1, style.rightElbowFold);
+  if (style.shoulderClearance) resolveArmTorsoClearance(next);
+  return next;
+}
+
+/** Applies FK deltas + optional analytical IK constraints + R6 style helpers + foot pinning cleanly into a pose. */
+export function applyIkPoseRequest(basePose: PoseValues, req: IkPoseRequest): PoseValues {
+  let next = clonePose(basePose);
+  const preFk = evaluateFK(basePose);
+  if (req.fk) {
+    for (const key of Object.keys(req.fk) as JointName[]) {
+      const patch = req.fk[key];
+      if (!patch) continue;
+      if (patch.pos) next[key].pos = [...patch.pos];
+      if (patch.rotDeg) next[key].rotDeg = [...patch.rotDeg];
+    }
+  }
+  if (req.ik) {
+    const follow = Math.max(0, Math.min(1, req.ik.torsoFollow ?? 0));
+    if (follow > 1e-3 && (req.ik.rightHandTarget || req.ik.leftHandTarget)) {
+      const isRight = Boolean(req.ik.rightHandTarget);
+      const tgt = (req.ik.rightHandTarget ?? req.ik.leftHandTarget)!;
+      const dx = tgt[0] - preFk.Torso.center[0];
+      const dz = -(tgt[2] - preFk.Torso.center[2]);
+      const dy = tgt[1] - preFk.Torso.center[1];
+      const sideBiasYaw = isRight ? 28 : -28;
+      const aimYaw = (Math.atan2(-dx, Math.max(0.25, dz)) * 180) / Math.PI;
+      const targetYaw = Math.max(-45, Math.min(45, sideBiasYaw + aimYaw * 0.45));
+      const targetPitch = Math.max(-20, Math.min(12, -8 + dy * 4));
+      next.Torso.rotDeg = [
+        Math.round((next.Torso.rotDeg[0] + (targetPitch - next.Torso.rotDeg[0]) * follow) * 100) / 100,
+        Math.round((next.Torso.rotDeg[1] + (targetYaw - next.Torso.rotDeg[1]) * follow) * 100) / 100,
+        next.Torso.rotDeg[2],
+      ];
+    }
+
+    if (req.ik.leftHandTarget) {
+      next["Left Arm"].rotDeg = solveLimbAim(next, "Left Arm", req.ik.leftHandTarget, 0, req.ik.leftArmPole);
+    }
+    if (req.ik.rightHandTarget) {
+      next["Right Arm"].rotDeg = solveLimbAim(next, "Right Arm", req.ik.rightHandTarget, 0, req.ik.rightArmPole);
+    }
+    if (req.ik.leftFootTarget) {
+      next["Left Leg"].rotDeg = solveLimbAim(next, "Left Leg", req.ik.leftFootTarget, 0, req.ik.leftLegPole ?? [0, 0, -1]);
+    }
+    if (req.ik.rightFootTarget) {
+      next["Right Leg"].rotDeg = solveLimbAim(next, "Right Leg", req.ik.rightFootTarget, 0, req.ik.rightLegPole ?? [0, 0, -1]);
+    }
+    if (req.ik.lookAt) {
+      next.Head.rotDeg = solveHeadLookAt(next, req.ik.lookAt);
+    }
+  }
+
+  if (req.style) {
+    next = applyR6StyleHelpers(next, req.style);
+  }
+
+  if (req.ik) {
+    const plantTarget = req.ik.plantTarget ?? "Torso";
+    const floorY = req.ik.floorY ?? 0;
+    const squashBend =
+      typeof req.style?.torsoSquash === "number" && req.style.torsoSquash > 1e-4
+        ? 24 * clampRange(req.style.torsoSquash, 0, 1)
+        : undefined;
+    const leftBend = req.ik.leftKneeBendDeg ?? req.style?.leftKneeBendDeg ?? squashBend;
+    const rightBend = req.ik.rightKneeBendDeg ?? req.style?.rightKneeBendDeg ?? squashBend;
+    const hasStyleKnee =
+      typeof req.style?.leftKneeBendDeg === "number" ||
+      typeof req.style?.rightKneeBendDeg === "number" ||
+      squashBend !== undefined;
+    const kneeOptions = {
+      preserveTorsoDrop: req.ik.preserveTorsoDrop ?? hasStyleKnee,
+      leftKneeBendDeg: leftBend,
+      rightKneeBendDeg: rightBend,
+    };
+    const hasCustomKnee =
+      Boolean(kneeOptions.preserveTorsoDrop) ||
+      typeof kneeOptions.leftKneeBendDeg === "number" ||
+      typeof kneeOptions.rightKneeBendDeg === "number";
+
+    if (req.ik.pinFeet && req.ik.pinFeet !== "none") {
+      next = solvePinFeet(
+        next,
+        req.ik.pinFeet,
+        {
+          left: req.ik.leftFootPinPos ?? preFk["Left Leg"].tipWorld,
+          right: req.ik.rightFootPinPos ?? preFk["Right Leg"].tipWorld,
+        },
+        floorY,
+        plantTarget,
+        kneeOptions
+      );
+    } else if (req.ik.plantFeet && req.ik.plantFeet !== "none") {
+      if (hasCustomKnee) {
+        let mode: "left" | "right" | "both";
+        if (req.ik.plantFeet === "lowest") {
+          const fkNow = evaluateFK(next);
+          const yL = fkNow["Left Leg"].tipWorld[1];
+          const yR = fkNow["Right Leg"].tipWorld[1];
+          mode = Math.abs(yL - yR) <= 0.08 ? "both" : yL < yR ? "left" : "right";
+        } else {
+          mode = req.ik.plantFeet;
+        }
+        next = solvePinFeet(next, mode, {}, floorY, plantTarget, kneeOptions);
+      } else {
+        next = solvePlantFeet(next, req.ik.plantFeet, floorY, plantTarget);
+      }
+    }
+  }
+  return next;
+}
+
+export interface FloorConstraintAnchors {
+  leftTip?: Vec3;
+  rightTip?: Vec3;
+  leftYawDeg?: number;
+  rightYawDeg?: number;
+}
+
+export interface SmartRigOptions {
+  floorY?: number;
+  pinFeet?: boolean;
+  stabilizeHead?: boolean;
+  lockedJoints?: Partial<Record<JointName, boolean>>;
+}
+
+function liftPartAboveFloor(
+  next: PoseValues,
+  leg: "Left Leg" | "Right Leg",
+  parentQuat: Quat,
+  minY: number,
+  floorY: number
+): void {
+  if (minY >= floorY) return;
+  const localLift = quatRotateVec3(quatConjugate(parentQuat), [0, floorY - minY, 0]);
+  next[leg].pos = [
+    roundScalar(next[leg].pos[0] + localLift[0], 3),
+    roundScalar(next[leg].pos[1] + localLift[1], 3),
+    roundScalar(next[leg].pos[2] + localLift[2], 3),
+  ];
+}
+
+function clampLegAttachmentOffset(
+  next: PoseValues,
+  leg: "Left Leg" | "Right Leg",
+  parentQuat: Quat,
+  floorY: number
+): void {
+  next[leg].pos = [
+    roundScalar(clampRange(next[leg].pos[0], -0.38, 0.38), 3),
+    roundScalar(clampRange(next[leg].pos[1], -0.2, 1.85), 3),
+    roundScalar(clampRange(next[leg].pos[2], -0.38, 0.38), 3),
+  ];
+  const fk = evaluateFK(next);
+  liftPartAboveFloor(next, leg, parentQuat, fk[leg].minY, floorY);
+}
+
+/**
+ * Enforces ground plane contact (`minFootY >= floorY`), smart leg-follow & standing rotation
+ * counter-balance, optional Pin Feet auto-step, and optional Head horizon stabilization.
+ */
+export function solveInteractiveFloorConstraint(
+  basePose: PoseValues,
+  editedJoint: JointName,
+  patch: { pos?: Vec3; rotDeg?: Vec3 },
+  anchors?: FloorConstraintAnchors,
+  floorYOrOpts: number | SmartRigOptions = 0
+): PoseValues {
+  const opts: SmartRigOptions =
+    typeof floorYOrOpts === "number" ? { floorY: floorYOrOpts } : floorYOrOpts;
+  const floorY = opts.floorY ?? 0;
+  const pinFeet = Boolean(opts.pinFeet);
+  const stabilizeHead = Boolean(opts.stabilizeHead);
+  const lockedJoints = opts.lockedJoints ?? {};
+
+  const baseFk = evaluateFK(basePose);
+  const next = clonePose(basePose);
+  if (patch.pos) {
+    next[editedJoint].pos = [roundScalar(patch.pos[0], 3), roundScalar(patch.pos[1], 3), roundScalar(patch.pos[2], 3)];
+  }
+  if (patch.rotDeg) {
+    next[editedJoint].rotDeg = [
+      roundScalar(patch.rotDeg[0], 2),
+      roundScalar(patch.rotDeg[1], 2),
+      roundScalar(patch.rotDeg[2], 2),
+    ];
+  }
+
+  if (editedJoint === "HumanoidRootPart") {
+    const candFk = evaluateFK(next);
+    const minFoot = Math.min(candFk["Left Leg"].minY, candFk["Right Leg"].minY);
+    if (minFoot < floorY) {
+      next.HumanoidRootPart.pos[1] = roundScalar(next.HumanoidRootPart.pos[1] + (floorY - minFoot), 3);
+    }
+    return next;
+  }
+
+  if (editedJoint === "Left Leg" || editedJoint === "Right Leg") {
+    const candFk = evaluateFK(next);
+    liftPartAboveFloor(next, editedJoint, candFk.Torso.rotationQuat, candFk[editedJoint].minY, floorY);
+    return next;
+  }
+
+  if (editedJoint === "Torso") {
+    let candFk = evaluateFK(next);
+    // Prevent waist/lower pelvis from burrowing below the arena floor at any lean angle.
+    const minPelvisY = floorY + 0.55;
+    if (candFk.Torso.minY < minPelvisY) {
+      next.Torso.pos[1] = roundScalar(next.Torso.pos[1] + (minPelvisY - candFk.Torso.minY), 3);
+      candFk = evaluateFK(next);
+    }
+
+    const torsoDeltaXZ: [number, number] = [
+      candFk.Torso.center[0] - baseFk.Torso.center[0],
+      candFk.Torso.center[2] - baseFk.Torso.center[2],
+    ];
+    const torsoRotChanged =
+      Math.hypot(
+        next.Torso.rotDeg[0] - basePose.Torso.rotDeg[0],
+        next.Torso.rotDeg[1] - basePose.Torso.rotDeg[1],
+        next.Torso.rotDeg[2] - basePose.Torso.rotDeg[2]
+      ) > 0.05;
+
+    const baseDrop = Math.max(0, R6_REST_ROOT_Y - (baseFk.Torso.center[1] - floorY));
+    const nowDrop = Math.max(0, R6_REST_ROOT_Y - (candFk.Torso.center[1] - floorY));
+    const deltaBend = clampRange(nowDrop * 66, 0, 52) - clampRange(baseDrop * 66, 0, 52);
+    const isAirborne = candFk.Torso.center[1] > R6_REST_ROOT_Y + floorY + 0.08;
+
+    const solveLeg = (leg: "Left Leg" | "Right Leg", anchorTip?: Vec3, anchorYaw?: number) => {
+      if (lockedJoints[leg]) return;
+
+      const legBase = baseFk[leg];
+      const legNow = candFk[leg];
+      const wasGrounded = legBase.minY <= floorY + 0.18;
+
+      const legDesc = R6_JOINTS[leg];
+      const hipLocalInTorso = add3(legDesc.p0, [-legDesc.p1[0], 0, -legDesc.p1[2]]);
+      const hipWorldNew = add3(candFk.Torso.center, quatRotateVec3(candFk.Torso.rotationQuat, hipLocalInTorso));
+      const baseTip = anchorTip ?? legBase.tipWorld;
+
+      let goalX = baseTip[0];
+      let goalZ = baseTip[2];
+      if (!pinFeet) {
+        // Smart Follow: feet track Torso's horizontal translation naturally
+        goalX = baseTip[0] + torsoDeltaXZ[0];
+        goalZ = baseTip[2] + torsoDeltaXZ[1];
+      } else {
+        // Pin Feet with Auto-Step: keep anchored unless Torso exceeds natural R6 stride reach (0.85 st)
+        const dx = goalX - hipWorldNew[0];
+        const dz = goalZ - hipWorldNew[2];
+        const reach = Math.hypot(dx, dz);
+        const maxStride = 0.85;
+        if (reach > maxStride && reach > 1e-4) {
+          const s = maxStride / reach;
+          goalX = hipWorldNew[0] + dx * s;
+          goalZ = hipWorldNew[2] + dz * s;
+        }
+      }
+
+      const legYaw =
+        typeof anchorYaw === "number"
+          ? anchorYaw
+          : Math.hypot(legBase.forward[0], legBase.forward[2]) > 0.2
+            ? (Math.atan2(-legBase.forward[0], -legBase.forward[2]) * 180) / Math.PI
+            : 0;
+
+      // Case A: Jumping above rest height
+      if (isAirborne) {
+        if (baseDrop > 0.004) {
+          const worldQuat = quatNorm(quatFromEulerXYZDeg([0, legYaw, 0]));
+          const localQuat = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), worldQuat));
+          next[leg].rotDeg = eulerXYZDegFromQuat(localQuat).map((v) => roundScalar(v, 2)) as Vec3;
+          next[leg].pos = [0, 0, 0];
+        }
+        const postJumpFk = evaluateFK(next)[leg];
+        liftPartAboveFloor(next, leg, candFk.Torso.rotationQuat, postJumpFk.minY, floorY);
+        return;
+      }
+
+      // Case B: Squatting / crouching downward while grounded
+      if (wasGrounded && (nowDrop > 0.004 || baseDrop > 0.004)) {
+        const downDir = quatRotateVec3(legBase.rotationQuat, [0, -1, 0]);
+        const localBack = quatRotateVec3(quatFromEulerXYZDeg([0, legYaw, 0]), [0, 0, 1]);
+        const backwardComp = downDir[0] * localBack[0] + downDir[2] * localBack[2];
+        const basePitch = (Math.atan2(backwardComp, Math.max(0.15, -downDir[1])) * 180) / Math.PI;
+        const targetBend = clampRange(basePitch + deltaBend, -45, 62);
+
+        const spreadBlend = Math.min(1, Math.abs(targetBend) / 10);
+        const wideX = safeRestSpreadX(goalX, leg, candFk.Torso.center[0]);
+        const finalGoalX = goalX + (wideX - goalX) * spreadBlend;
+
+        if (candFk.Torso.center[1] <= R6_REST_ROOT_Y + floorY + 0.004) {
+          const solved = solveKneeBentFoot(next, leg, [finalGoalX, floorY, goalZ], targetBend, floorY, legYaw);
+          next[leg] = solved[leg];
+          clampLegAttachmentOffset(next, leg, candFk.Torso.rotationQuat, floorY);
+        } else {
+          const worldQuat = quatNorm(
+            quatMul(quatFromEulerXYZDeg([0, legYaw, 0]), quatFromEulerXYZDeg([-targetBend, 0, 0]))
+          );
+          const localQuat = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), worldQuat));
+          next[leg].rotDeg = eulerXYZDegFromQuat(localQuat).map((v) => roundScalar(v, 2)) as Vec3;
+          next[leg].pos = [0, 0, 0];
+        }
+        return;
+      }
+
+      // Case C: Standing Torso rotation — counter-rotate grounded legs so feet stay planted & attached
+      if (wasGrounded && torsoRotChanged && nowDrop <= 0.004) {
+        const legLocalQ = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), legBase.rotationQuat));
+        next[leg].rotDeg = eulerXYZDegFromQuat(legLocalQ).map((v) => roundScalar(v, 2)) as Vec3;
+        next[leg].pos = [0, 0, 0];
+
+        if (pinFeet) {
+          const afterRotFk = evaluateFK(next)[leg];
+          const deltaTip = sub3([goalX, afterRotFk.tipWorld[1], goalZ], afterRotFk.tipWorld);
+          const localPinShift = quatRotateVec3(quatConjugate(candFk.Torso.rotationQuat), deltaTip);
+          next[leg].pos = [roundScalar(localPinShift[0], 3), 0, roundScalar(localPinShift[2], 3)];
+          clampLegAttachmentOffset(next, leg, candFk.Torso.rotationQuat, floorY);
+          return;
+        }
+
+        const afterRotFk = evaluateFK(next)[leg];
+        liftPartAboveFloor(next, leg, candFk.Torso.rotationQuat, afterRotFk.minY, floorY);
+        return;
+      }
+
+      // Case D: Standing translation — if Pin Feet active, aim/shift slightly within stride reach; else FK follows
+      if (wasGrounded && pinFeet && Math.hypot(torsoDeltaXZ[0], torsoDeltaXZ[1]) > 0.004) {
+        next[leg].rotDeg = solveLimbAim(next, leg, [goalX, floorY, goalZ], 0, candFk.Torso.forward);
+        next[leg].pos = [0, 0, 0];
+        const aimedFk = evaluateFK(next)[leg];
+        const residual = sub3([goalX, aimedFk.tipWorld[1], goalZ], aimedFk.tipWorld);
+        const localShift = quatRotateVec3(quatConjugate(candFk.Torso.rotationQuat), residual);
+        next[leg].pos = [roundScalar(localShift[0], 3), 0, roundScalar(localShift[2], 3)];
+        clampLegAttachmentOffset(next, leg, candFk.Torso.rotationQuat, floorY);
+        return;
+      }
+
+      liftPartAboveFloor(next, leg, candFk.Torso.rotationQuat, legNow.minY, floorY);
+    };
+
+    solveLeg("Left Leg", anchors?.leftTip, anchors?.leftYawDeg);
+    solveLeg("Right Leg", anchors?.rightTip, anchors?.rightYawDeg);
+
+    // Optional Head Horizon Stabilization: keeps Head balanced against sudden Torso lean/twist
+    if (stabilizeHead && torsoRotChanged && !lockedJoints.Head) {
+      const deltaTorso = quatNorm(quatMul(candFk.Torso.rotationQuat, quatConjugate(baseFk.Torso.rotationQuat)));
+      const partialTorso = quatSlerpSafe([0, 0, 0, 1], deltaTorso, 0.45);
+      const desiredHeadWorld = quatNorm(quatMul(partialTorso, baseFk.Head.rotationQuat));
+      const headLocal = quatNorm(quatMul(quatConjugate(candFk.Torso.rotationQuat), desiredHeadWorld));
+      next.Head.rotDeg = eulerXYZDegFromQuat(headLocal).map((v) => roundScalar(v, 2)) as Vec3;
+    }
+
+    const finalFk = evaluateFK(next);
+    const minFootAfter = Math.min(finalFk["Left Leg"].minY, finalFk["Right Leg"].minY);
+    if (minFootAfter < floorY - 0.002) {
+      next.Torso.pos[1] = roundScalar(next.Torso.pos[1] + (floorY - minFootAfter), 3);
+    }
+    return next;
+  }
+
+  return next;
+}
+
+/** Resets accumulated leg detachment offsets and plants the lowest sole cleanly onto floorY. */
+export function centerAndPlantFeet(pose: PoseValues, floorY = 0): PoseValues {
+  const next = clonePose(pose);
+  for (const leg of ["Left Leg", "Right Leg"] as const) {
+    next[leg].pos = [0, 0, 0];
+    const fkTorso = evaluateFK(next).Torso;
+    const fkLeg = evaluateFK(next)[leg];
+    if (fkLeg.up[1] < 0.25) {
+      next[leg].rotDeg = [0, 0, 0];
+    } else {
+      const localQ = quatNorm(quatMul(quatConjugate(fkTorso.rotationQuat), fkLeg.rotationQuat));
+      next[leg].rotDeg = eulerXYZDegFromQuat(localQ).map((v) => roundScalar(v, 2)) as Vec3;
+    }
+  }
+  return solvePlantFeet(next, "lowest", floorY, "Torso");
+}
+
+/**
+ * Pose Breakdowner (Tween Machine): blends between the previous and next keyframe around `frame`
+ * using `factor` in [-0.25 .. 1.25] (supports anticipation < 0 and overshoot > 1).
+ */
+export function computeBreakdownPose(
+  clip: RigClip,
+  frame: number,
+  factor: number,
+  targetJoint?: JointName
+): PoseValues {
+  const basePose = evaluateClipPose(clip, frame);
+  const jointsToBlend = targetJoint ? [targetJoint] : R6_HIERARCHY_ORDER;
+
+  for (const joint of jointsToBlend) {
+    const kfs = sortKeyframes(clip.tracks[joint] ?? []);
+    if (kfs.length < 2) continue;
+
+    let prev = kfs[0];
+    let next = kfs[kfs.length - 1];
+    for (let i = 0; i < kfs.length; i++) {
+      if (kfs[i].frame < frame) prev = kfs[i];
+      if (kfs[i].frame > frame) {
+        next = kfs[i];
+        break;
+      }
+    }
+    if (prev.frame === next.frame) continue;
+
+    const pA = prev.pos ?? [0, 0, 0];
+    const pB = next.pos ?? [0, 0, 0];
+    const blendedPos = lerp3(pA, pB, factor).map((v) => roundScalar(v, 3)) as Vec3;
+    const qa = quatFromEulerXYZDeg(prev.rotDeg);
+    const qb = quatFromEulerXYZDeg(next.rotDeg);
+    const blendedRot = eulerXYZDegFromQuat(quatSlerpSafe(qa, qb, factor)).map((v) => roundScalar(v, 2)) as Vec3;
+
+    basePose[joint] = { pos: blendedPos, rotDeg: blendedRot };
+  }
+  return basePose;
+}
+
+/**
+ * Ramer-Douglas-Peucker sparse curve reduction: converts dense baked 60fps keyframes
+ * into editable sparse Bezier keyframes (`auto_clamped`) preserving peaks and timing.
+ */
+export function simplifyTrackToBezier(kfs: Keyframe[], rotTolDeg = 2.2, posTol = 0.025): Keyframe[] {
+  const sorted = sortKeyframes(kfs);
+  if (sorted.length <= 2) {
+    return sorted.map((k) => ({
+      ...k,
+      easing: "Bezier",
+      direction: "Out",
+      rotTangents: { mode: "auto_clamped" },
+      posTangents: k.pos ? { mode: "auto_clamped" } : undefined,
+    }));
+  }
+
+  const pointLineErr = (a: Keyframe, b: Keyframe, p: Keyframe): number => {
+    const span = Math.max(1e-5, b.frame - a.frame);
+    const u = (p.frame - a.frame) / span;
+    let maxRatio = 0;
+    for (let i = 0; i < 3; i++) {
+      const interpRot = a.rotDeg[i] + (b.rotDeg[i] - a.rotDeg[i]) * u;
+      maxRatio = Math.max(maxRatio, Math.abs(p.rotDeg[i] - interpRot) / Math.max(0.1, rotTolDeg));
+      const ap = a.pos?.[i] ?? 0;
+      const bp = b.pos?.[i] ?? 0;
+      const pp = p.pos?.[i] ?? 0;
+      const interpPos = ap + (bp - ap) * u;
+      maxRatio = Math.max(maxRatio, Math.abs(pp - interpPos) / Math.max(0.002, posTol));
+    }
+    return maxRatio;
+  };
+
+  const keep = new Array<boolean>(sorted.length).fill(false);
+  keep[0] = true;
+  keep[sorted.length - 1] = true;
+
+  const recurse = (lo: number, hi: number) => {
+    if (hi - lo <= 1) return;
+    let bestIdx = -1;
+    let bestErr = 1.0;
+    for (let i = lo + 1; i < hi; i++) {
+      const err = pointLineErr(sorted[lo], sorted[hi], sorted[i]);
+      if (err > bestErr) {
+        bestErr = err;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1) {
+      keep[bestIdx] = true;
+      recurse(lo, bestIdx);
+      recurse(bestIdx, hi);
+    }
+  };
+
+  recurse(0, sorted.length - 1);
+
+  return sorted
+    .filter((_, idx) => keep[idx])
+    .map((k) => ({
+      frame: k.frame,
+      pos: k.pos ? ([...k.pos] as Vec3) : undefined,
+      rotDeg: [...k.rotDeg] as Vec3,
+      easing: "Bezier",
+      direction: "Out",
+      rotTangents: { mode: "auto_clamped" },
+      posTangents: k.pos ? { mode: "auto_clamped" } : undefined,
+    }));
+}
+
+/** Solves interactive 3D Viewport IK Handle aiming for any of the 4 R6 limbs. */
+export function solveLimbIkTarget(basePose: PoseValues, limb: LimbJoint, worldTarget: Vec3, floorLock = false): PoseValues {
+  const next = clonePose(basePose);
+  const fk = evaluateFK(next);
+  const isLeg = limb === "Left Leg" || limb === "Right Leg";
+  const clampedTarget: Vec3 =
+    floorLock && isLeg ? [worldTarget[0], Math.max(0, worldTarget[1]), worldTarget[2]] : worldTarget;
+  const pole: Vec3 = isLeg ? fk.Torso.forward : [0, 1, 0];
+  next[limb].rotDeg = solveLimbAim(next, limb, clampedTarget, 0, pole);
+  if (floorLock && isLeg) {
+    return solveInteractiveFloorConstraint(next, limb, next[limb], undefined, 0);
+  }
+  return next;
+}
+
+/**
+ * Solves an arbitrary R6 joint toward a 3D world-space trajectory handle position.
+ * Limbs aim toward the target and absorb small radial reach/smear deltas within `maxLimbStretch`.
+ */
+export function solveJointTrajectoryTarget(
+  basePose: PoseValues,
+  joint: JointName,
+  worldTarget: Vec3,
+  opts?: { floorLock?: boolean; maxLimbStretch?: number }
+): PoseValues {
+  const next = clonePose(basePose);
+  const fk = evaluateFK(next);
+  const maxStretch = opts?.maxLimbStretch ?? 1.2;
+  const floorLock = Boolean(opts?.floorLock);
+
+  if (joint === "Left Arm" || joint === "Right Arm" || joint === "Left Leg" || joint === "Right Leg") {
+    const isLeg = joint === "Left Leg" || joint === "Right Leg";
+    const pole: Vec3 = isLeg ? fk.Torso.forward : [0, 1, 0];
+    next[joint].rotDeg = solveLimbAim(next, joint, worldTarget, 0, pole);
+
+    const fkAfter = evaluateFK(next);
+    const residualWorld = sub3(worldTarget, fkAfter[joint].tipWorld);
+    const residualLocal = quatRotateVec3(quatConjugate(fkAfter.Torso.rotationQuat), residualWorld);
+    let px = next[joint].pos[0] + residualLocal[0];
+    let py = next[joint].pos[1] + residualLocal[1];
+    let pz = next[joint].pos[2] + residualLocal[2];
+    const mag = Math.hypot(px, py, pz);
+    if (mag > maxStretch && mag > 1e-5) {
+      const k = maxStretch / mag;
+      px *= k;
+      py *= k;
+      pz *= k;
+    }
+    next[joint].pos = [roundScalar(px, 3), roundScalar(py, 3), roundScalar(pz, 3)];
+    if (floorLock && isLeg) {
+      return solveInteractiveFloorConstraint(basePose, joint, next[joint], undefined, 0);
+    }
+    return next;
+  }
+
+  if (joint === "Torso") {
+    const delta = sub3(worldTarget, fk.Torso.center);
+    const localDelta = quatRotateVec3(quatConjugate(fk.HumanoidRootPart.rotationQuat), delta);
+    next.Torso.pos = [
+      roundScalar(next.Torso.pos[0] + localDelta[0], 3),
+      roundScalar(next.Torso.pos[1] + localDelta[1], 3),
+      roundScalar(next.Torso.pos[2] + localDelta[2], 3),
+    ];
+    if (floorLock) {
+      return solveInteractiveFloorConstraint(basePose, "Torso", next.Torso, undefined, 0);
+    }
+    return next;
+  }
+
+  if (joint === "HumanoidRootPart") {
+    next.HumanoidRootPart.pos = [
+      roundScalar(worldTarget[0], 3),
+      roundScalar(worldTarget[1] - R6_REST_ROOT_Y, 3),
+      roundScalar(worldTarget[2], 3),
+    ];
+    if (floorLock) {
+      return solveInteractiveFloorConstraint(basePose, "HumanoidRootPart", next.HumanoidRootPart, undefined, 0);
+    }
+    return next;
+  }
+
+  next.Head.rotDeg = solveHeadLookAt(next, worldTarget);
+  return next;
+}
+
+/**
+ * Sculpts a 3D motion path arc in real time: by default (`falloffFrames = 0`) edits
+ * strictly ONLY `targetFrame` on `joint`, anchoring endpoints if the track had < 2 keys
+ * so the rest of the clip never shifts together. Opt-in `falloffFrames > 0` blends neighbors.
+ */
+export function sculptClipTrajectory(
+  baseClip: RigClip,
+  joint: JointName,
+  targetFrame: number,
+  worldTarget: Vec3,
+  opts?: { falloffFrames?: number; floorLock?: boolean }
+): RigClip {
+  const cleanFrame = Math.max(0, Math.min(baseClip.durationFrames, Math.round(targetFrame)));
+  const falloffFrames = Math.max(0, Math.round(opts?.falloffFrames ?? 0));
+  const floorLock = Boolean(opts?.floorLock);
+
+  const basePoseAtTarget = evaluateClipPose(baseClip, cleanFrame);
+  const fkTarget = evaluateFK(basePoseAtTarget);
+  const origPt =
+    joint === "Torso" || joint === "HumanoidRootPart"
+      ? fkTarget[joint].center
+      : fkTarget[joint].tipWorld;
+  const deltaWorld = sub3(worldTarget, origPt);
+
+  const origJointKeys = baseClip.tracks[joint] ?? [];
+  const defaultEasing: EasingStyle = origJointKeys.some((k) => k.easing === "Bezier") ? "Bezier" : "Sine";
+  const nextTracks = cloneTracksFast(baseClip.tracks);
+
+  const upsertJointVal = (j: JointName, frame: number, val: JointTransformValue) => {
+    const list = [...(nextTracks[j] ?? [])];
+    const idx = list.findIndex((k) => k.frame === frame);
+    const prev = idx >= 0 ? list[idx] : undefined;
+    const posNonZero = val.pos.some((v) => Math.abs(v) > 1e-4);
+    const entry: Keyframe = {
+      frame,
+      pos: posNonZero ? [val.pos[0], val.pos[1], val.pos[2]] : undefined,
+      rotDeg: [val.rotDeg[0], val.rotDeg[1], val.rotDeg[2]],
+      easing: prev?.easing ?? defaultEasing,
+      direction: prev?.direction ?? "Out",
+      ...(prev?.rotTangents
+        ? { rotTangents: prev.rotTangents }
+        : !prev && defaultEasing === "Bezier"
+          ? { rotTangents: { mode: "auto_clamped" } }
+          : {}),
+      ...(prev?.posTangents ? { posTangents: prev.posTangents } : {}),
+    };
+    if (idx >= 0) list[idx] = entry;
+    else list.push(entry);
+    list.sort((a, b) => a.frame - b.frame);
+    nextTracks[j] = list;
+  };
+
+  // Prevent whole-clip shifting on 0-key / 1-key tracks by anchoring clip start/end first
+  if (origJointKeys.length < 2) {
+    if (cleanFrame > 0 && !origJointKeys.some((k) => k.frame === 0)) {
+      upsertJointVal(joint, 0, evaluateClipPose(baseClip, 0)[joint]);
+    }
+    if (cleanFrame < baseClip.durationFrames && !origJointKeys.some((k) => k.frame === baseClip.durationFrames)) {
+      upsertJointVal(joint, baseClip.durationFrames, evaluateClipPose(baseClip, baseClip.durationFrames)[joint]);
+    }
+  }
+
+  const solvedTarget = solveJointTrajectoryTarget(basePoseAtTarget, joint, worldTarget, { floorLock });
+  solvedTarget[joint] = {
+    ...solvedTarget[joint],
+    rotDeg: unwrapEulerNear(solvedTarget[joint].rotDeg, basePoseAtTarget[joint].rotDeg),
+  };
+  upsertJointVal(joint, cleanFrame, solvedTarget[joint]);
+  if (joint === "Torso" && floorLock) {
+    upsertJointVal("Left Leg", cleanFrame, solvedTarget["Left Leg"]);
+    upsertJointVal("Right Leg", cleanFrame, solvedTarget["Right Leg"]);
+  }
+
+  if (falloffFrames > 0) {
+    for (const k of origJointKeys) {
+      const dist = Math.abs(k.frame - cleanFrame);
+      if (dist === 0 || dist > falloffFrames) continue;
+      const w = 0.5 * (1 + Math.cos((Math.PI * dist) / (falloffFrames + 1)));
+      const poseK = evaluateClipPose(baseClip, k.frame);
+      const fkK = evaluateFK(poseK);
+      const origK =
+        joint === "Torso" || joint === "HumanoidRootPart" ? fkK[joint].center : fkK[joint].tipWorld;
+      const shiftedK: Vec3 = [
+        origK[0] + deltaWorld[0] * w,
+        origK[1] + deltaWorld[1] * w,
+        origK[2] + deltaWorld[2] * w,
+      ];
+      const solvedK = solveJointTrajectoryTarget(poseK, joint, shiftedK, { floorLock });
+      solvedK[joint] = {
+        ...solvedK[joint],
+        rotDeg: unwrapEulerNear(solvedK[joint].rotDeg, poseK[joint].rotDeg),
+      };
+      upsertJointVal(joint, k.frame, solvedK[joint]);
+      if (joint === "Torso" && floorLock) {
+        upsertJointVal("Left Leg", k.frame, solvedK["Left Leg"]);
+        upsertJointVal("Right Leg", k.frame, solvedK["Right Leg"]);
+      }
+    }
+  }
+
+  return { ...baseClip, tracks: nextTracks };
+}
+
+/**
+ * Automated Smart Timing & Path Classifier ("Auto Inteligente"):
+ * Assigns Linear to flat holds, Quad In + straight to fast strikes/impacts,
+ * Cubic Out to follow-through settles, Cubic InOut to windups, and auto_clamped Bezier to mid-swings.
+ */
+export function applyAutoSmartMotion(clip: RigClip, targetJoint?: JointName): RigClip {
+  const joints = targetJoint ? [targetJoint] : R6_HIERARCHY_ORDER;
+  const nextTracks = cloneTracksFast(clip.tracks);
+  const markers = clip.markers ?? [];
+
+  for (const j of joints) {
+    const raw = nextTracks[j];
+    if (!raw || raw.length === 0) continue;
+    const sorted = sortKeyframes(raw);
+    const updated: Keyframe[] = [];
+
+    for (let i = 0; i < sorted.length; i++) {
+      const cur = sorted[i];
+      if (i === 0) {
+        updated.push({
+          ...cur,
+          pathMode: "auto",
+          arcDirection: undefined,
+          arcAmount: undefined,
+        });
+        continue;
+      }
+      const prev = sorted[i - 1];
+      const next = sorted[i + 1];
+
+      const angDiff = (a: number, b: number) => {
+        const d = Math.abs(a - b) % 360;
+        return d > 180 ? 360 - d : d;
+      };
+      const angDelta = Math.hypot(
+        angDiff(cur.rotDeg[0], prev.rotDeg[0]),
+        angDiff(cur.rotDeg[1], prev.rotDeg[1]),
+        angDiff(cur.rotDeg[2], prev.rotDeg[2])
+      );
+      const pA = prev.pos ?? [0, 0, 0];
+      const pB = cur.pos ?? [0, 0, 0];
+      const posDelta = Math.hypot(pB[0] - pA[0], pB[1] - pA[1], pB[2] - pA[2]);
+      const span = Math.max(1, cur.frame - prev.frame);
+      const degPerFrame = angDelta / span;
+
+      const prevWasHold =
+        i >= 2 &&
+        (() => {
+          const pp = sorted[i - 2];
+          const ad = Math.hypot(
+            angDiff(prev.rotDeg[0], pp.rotDeg[0]),
+            angDiff(prev.rotDeg[1], pp.rotDeg[1]),
+            angDiff(prev.rotDeg[2], pp.rotDeg[2])
+          );
+          return ad < 2;
+        })();
+
+      const nextAngDelta = next
+        ? Math.hypot(
+            angDiff(next.rotDeg[0], cur.rotDeg[0]),
+            angDiff(next.rotDeg[1], cur.rotDeg[1]),
+            angDiff(next.rotDeg[2], cur.rotDeg[2])
+          )
+        : 0;
+
+      const nearStrike = markers.some(
+        (m) =>
+          Math.abs(m.frame - cur.frame) <= 2 &&
+          (m.kind === "active" || m.kind === "hit" || /hit|strike|snap|impact/i.test(m.label))
+      );
+
+      if (angDelta < 2 && posDelta < 0.02) {
+        updated.push({
+          ...cur,
+          easing: "Linear",
+          direction: "Out",
+          pathMode: "auto",
+          arcDirection: undefined,
+          arcAmount: undefined,
+          rotTangents: undefined,
+          posTangents: undefined,
+        });
+      } else if (degPerFrame >= 10 || span <= 4 || nearStrike) {
+        updated.push({
+          ...cur,
+          easing: "Quad",
+          direction: "In",
+          pathMode: "straight",
+          arcDirection: undefined,
+          arcAmount: undefined,
+          rotTangents: undefined,
+          posTangents: undefined,
+        });
+      } else if (!next || nextAngDelta < 2) {
+        updated.push({
+          ...cur,
+          easing: "Cubic",
+          direction: "Out",
+          pathMode: "auto",
+          arcDirection: undefined,
+          arcAmount: undefined,
+          rotTangents: undefined,
+          posTangents: undefined,
+        });
+      } else if (i === 1 || prevWasHold) {
+        updated.push({
+          ...cur,
+          easing: "Cubic",
+          direction: "InOut",
+          pathMode: "auto",
+          arcDirection: undefined,
+          arcAmount: undefined,
+          rotTangents: undefined,
+          posTangents: undefined,
+        });
+      } else {
+        updated.push({
+          ...cur,
+          easing: "Bezier",
+          direction: "Out",
+          pathMode: "auto",
+          arcDirection: undefined,
+          arcAmount: undefined,
+          rotTangents: { mode: "auto_clamped" },
+          posTangents: cur.pos ? { mode: "auto_clamped" } : undefined,
+        });
+      }
+    }
+    nextTracks[j] = updated;
+  }
+
+  return { ...clip, tracks: nextTracks };
+}
+
+/** Fast structural track clone (replaces slow JSON.parse(JSON.stringify(tracks)) in drag handlers). */
+export function cloneTracksFast(
+  tracks: Partial<Record<JointName, Keyframe[]>>
+): Partial<Record<JointName, Keyframe[]>> {
+  const out: Partial<Record<JointName, Keyframe[]>> = {};
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const list = tracks[joint];
+    if (!list) continue;
+    out[joint] = list.map((k) => ({
+      frame: k.frame,
+      pos: k.pos ? [k.pos[0], k.pos[1], k.pos[2]] : undefined,
+      rotDeg: [k.rotDeg[0], k.rotDeg[1], k.rotDeg[2]],
+      easing: k.easing,
+      direction: k.direction,
+      ...(k.pathMode ? { pathMode: k.pathMode } : {}),
+      ...(k.arcDirection ? { arcDirection: k.arcDirection } : {}),
+      ...(typeof k.arcAmount === "number" ? { arcAmount: k.arcAmount } : {}),
+      rotTangents: k.rotTangents
+        ? {
+            mode: k.rotTangents.mode,
+            in: k.rotTangents.in?.map((h) => ({ ...h })) as ChannelTangents["in"],
+            out: k.rotTangents.out?.map((h) => ({ ...h })) as ChannelTangents["out"],
+          }
+        : undefined,
+      posTangents: k.posTangents
+        ? {
+            mode: k.posTangents.mode,
+            in: k.posTangents.in?.map((h) => ({ ...h })) as ChannelTangents["in"],
+            out: k.posTangents.out?.map((h) => ({ ...h })) as ChannelTangents["out"],
+          }
+        : undefined,
+    }));
+  }
+  return out;
+}
+
+function sameVec3(a?: Vec3, b?: Vec3): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+function sameChannelTangents(a?: ChannelTangents, b?: ChannelTangents): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a.mode !== b.mode) return false;
+  for (let i = 0; i < 3; i++) {
+    const ai = a.in?.[i];
+    const bi = b.in?.[i];
+    if ((ai?.dt ?? null) !== (bi?.dt ?? null) || (ai?.dv ?? null) !== (bi?.dv ?? null)) return false;
+    const ao = a.out?.[i];
+    const bo = b.out?.[i];
+    if ((ao?.dt ?? null) !== (bo?.dt ?? null) || (ao?.dv ?? null) !== (bo?.dv ?? null)) return false;
+  }
+  return true;
+}
+
+/** Fast structural clip comparison (replaces expensive JSON.stringify in commitClipChange). */
+export function clipsStructurallyEqual(a: RigClip, b: RigClip): boolean {
+  if (a === b) return true;
+  if (a.durationFrames !== b.durationFrames || a.fps !== b.fps || a.loop !== b.loop) return false;
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const la = a.tracks[joint] ?? [];
+    const lb = b.tracks[joint] ?? [];
+    if (la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i++) {
+      const ka = la[i];
+      const kb = lb[i];
+      if (
+        ka.frame !== kb.frame ||
+        ka.easing !== kb.easing ||
+        ka.direction !== kb.direction ||
+        (ka.pathMode ?? "auto") !== (kb.pathMode ?? "auto") ||
+        (ka.arcDirection ?? "auto") !== (kb.arcDirection ?? "auto") ||
+        (ka.arcAmount ?? null) !== (kb.arcAmount ?? null) ||
+        !sameVec3(ka.pos, kb.pos) ||
+        !sameVec3(ka.rotDeg, kb.rotDeg) ||
+        !sameChannelTangents(ka.rotTangents, kb.rotTangents) ||
+        !sameChannelTangents(ka.posTangents, kb.posTangents)
+      ) {
+        return false;
+      }
+    }
+  }
+  const ma = a.markers ?? [];
+  const mb = b.markers ?? [];
+  if (ma.length !== mb.length) return false;
+  for (let i = 0; i < ma.length; i++) {
+    if (ma[i].frame !== mb[i].frame || ma[i].label !== mb[i].label || ma[i].kind !== mb[i].kind) return false;
+  }
+  const fa = a.fx ?? [];
+  const fb = b.fx ?? [];
+  if (fa.length !== fb.length) return false;
+  for (let i = 0; i < fa.length; i++) {
+    if (fa[i].frame !== fb[i].frame || fa[i].kind !== fb[i].kind || fa[i].durationFrames !== fb[i].durationFrames) {
+      return false;
+    }
+  }
+  const pa = a.props ?? [];
+  const pb = b.props ?? [];
+  if (pa.length !== pb.length) return false;
+  for (let i = 0; i < pa.length; i++) {
+    if (
+      pa[i].id !== pb[i].id ||
+      pa[i].preset !== pb[i].preset ||
+      pa[i].socket !== pb[i].socket ||
+      pa[i].scale !== pb[i].scale ||
+      pa[i].visible !== pb[i].visible ||
+      !sameVec3(pa[i].offset, pb[i].offset) ||
+      !sameVec3(pa[i].rotDeg, pb[i].rotDeg)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}

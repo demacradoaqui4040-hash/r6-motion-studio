@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "r6-anim-studio": {
+      "command": "node",
+      "args": [
+        "<RUTA_LOCAL_AL_REPO>/dist/server/mcp/server.js"
+      ],
+      "env": {
+        "ANIM_STUDIO_DAEMON_URL": "http://127.0.0.1:4177"
+      }
+    }
+  }
+}

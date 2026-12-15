@@ -1,0 +1,273 @@
+@import "tailwindcss";
+
+:root {
+  /* Calibrated Obsidian Neutral Surfaces (Apple Pro aesthetic) */
+  --bg-stage-center: #191a1f;
+  --bg-stage-edge: #0c0d10;
+  --bg-obsidian: #111214;
+  --bg-panel: #18191c;
+  --bg-panel-elevated: #222328;
+  --bg-panel-highest: #2d2f36;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+
+  /* Crisp Studio Typography Palette */
+  --text-primary: #f2f3f5;
+  --text-secondary: #a0a4ae;
+  --text-muted: #6e737f;
+
+  /* Calibrated Studio Crimson (Primary Action, Playhead, Active Selection) */
+  --crimson: #d93842;
+  --crimson-hover: #e74650;
+  --crimson-bar: #5e2026;
+  --crimson-soft: rgba(217, 56, 66, 0.18);
+  --crimson-text: #ff8f96;
+
+  /* Technical Axis & Keyframe Accents */
+  --axis-x: #e05252;
+  --axis-y: #52c168;
+  --axis-z: #4b8fd4;
+  --keyframe-gold: #e0b454;
+
+  /* Snappy Pro + M3 Expressive Motion Tokens */
+  --ease-snap: cubic-bezier(0.2, 0, 0, 1);
+  --motion-spatial-fast: 160ms cubic-bezier(0.32, 1.15, 0.22, 1);
+  --motion-effects-fast: 80ms ease-out;
+
+  /* 2026 Concentric Geometry Tokens */
+  --radius-popover: 14px;
+  --radius-group: 8px;
+  --radius-control: 6px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-obsidian);
+  color: var(--text-primary);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+:focus-visible {
+  outline: 2px solid #d93842;
+  outline-offset: 2px;
+}
+
+input[type="range"] {
+  accent-color: #d93842;
+}
+
+/* Custom Sleek Hairline Studio Slider */
+.pro-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  height: 18px;
+  cursor: pointer;
+}
+
+.pro-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    #d93842 0%,
+    #d93842 var(--pct, 50%),
+    #2a2c33 var(--pct, 50%),
+    #2a2c33 100%
+  );
+}
+
+.pro-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -4px;
+  border-radius: 9999px;
+  background: #f2f3f5;
+  border: 1.5px solid #d93842;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 80ms ease-out;
+}
+
+.pro-slider:hover::-webkit-slider-thumb,
+.pro-slider:active::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+.pro-slider::-moz-range-track {
+  height: 3px;
+  border-radius: 9999px;
+  background: #2a2c33;
+}
+
+.pro-slider::-moz-range-progress {
+  height: 3px;
+  border-radius: 9999px;
+  background: #d93842;
+}
+
+.pro-slider::-moz-range-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  background: #f2f3f5;
+  border: 1.5px solid #d93842;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 80ms ease-out;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+.font-display {
+  font-family: "Plus Jakarta Sans", "Inter", sans-serif;
+  letter-spacing: -0.015em;
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-stage-bg {
+  background: radial-gradient(
+    ellipse 70% 70% at 50% 48%,
+    var(--bg-stage-center) 0%,
+    var(--bg-stage-edge) 100%
+  );
+}
+
+/* Liquid Glass Capsule with Specular 1px Top Rim */
+.pro-glass-capsule,
+.glass-pill {
+  background: rgba(24, 25, 28, 0.84);
+  backdrop-filter: blur(16px) saturate(1.15);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 10px 28px rgba(0, 0, 0, 0.44);
+}
+
+/* Calibrated Crimson CTA with Anodized Specular Edge */
+.pro-btn-crimson {
+  background: linear-gradient(180deg, #e0424c 0%, #c92f39 100%);
+  border: 1px solid rgba(255, 165, 170, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 4px 14px rgba(217, 56, 66, 0.26);
+  transition:
+    transform var(--motion-effects-fast),
+    filter var(--motion-effects-fast),
+    box-shadow var(--motion-effects-fast);
+}
+
+.pro-btn-crimson:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 6px 18px rgba(217, 56, 66, 0.34);
+}
+
+.pro-btn-crimson:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* Tactile Surface Pill / Button */
+.pro-btn-surface {
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition:
+    transform var(--motion-effects-fast),
+    background-color var(--motion-effects-fast),
+    color var(--motion-effects-fast),
+    border-color var(--motion-effects-fast);
+}
+
+.pro-btn-surface:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.studio-spring-fast,
+.pro-snap {
+  transition:
+    transform var(--motion-effects-fast),
+    background-color var(--motion-effects-fast),
+    color var(--motion-effects-fast),
+    border-color var(--motion-effects-fast);
+}
+
+.studio-spring-fast:active:not(:disabled),
+.pro-snap:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@keyframes panelEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.studio-panel-in {
+  animation: panelEnter 120ms var(--ease-snap) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .studio-spring-fast:active:not(:disabled),
+  .pro-snap:active:not(:disabled),
+  .pro-btn-crimson:active:not(:disabled),
+  .pro-btn-surface:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.13);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+}

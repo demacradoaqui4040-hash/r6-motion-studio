@@ -1,0 +1,13 @@
+node_modules/
+dist/
+snapshots/
+clips/
+projects/
+exports/
+*.moonanim.json
+*.r6proj.json
+*.tmp
+*.log
+.DS_Store
+.env
+.env.*

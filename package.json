@@ -1,0 +1,42 @@
+{
+  "name": "r6-anim-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AAA R6 3D Animation Studio with live WebSocket sync, pure-text kinematic telemetry, and stdio MCP server",
+  "scripts": {
+    "dev": "concurrently -k -n STUDIO,VITE \"tsx watch src/server/daemon.ts\" \"vite --port 5173\"",
+    "server": "tsx src/server/daemon.ts",
+    "mcp": "tsx src/mcp/server.ts",
+    "mcp:fast": "node dist/server/mcp/server.js",
+    "cli": "tsx src/cli/index.ts",
+    "build": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.node.json && vite build",
+    "build:mcp": "tsc -p tsconfig.node.json",
+    "test": "tsx --test src/__tests__/*.test.ts",
+    "rig:extract": "\"C:/Program Files/Blender Foundation/Blender 5.1/blender.exe\" -b --python scripts/build_r6_glb.py"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.176.0",
+    "ws": "^8.18.2",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.6",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@types/three": "^0.176.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "playwright-core": "^1.52.0",
+    "tailwindcss": "^4.1.6",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
