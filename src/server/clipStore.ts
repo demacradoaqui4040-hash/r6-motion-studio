@@ -37,6 +37,15 @@ export const HISTORY_DIR = path.join(CLIPS_DIR, ".history");
 export const PROJECTS_DIR = path.join(STUDIO_ROOT, "projects");
 export const WORKSPACE_STATE_PATH = path.join(PROJECTS_DIR, ".local", "workspace.json");
 
+export function getProjectsDir(): string {
+  const override = process.env.ANIM_STUDIO_PROJECTS_DIR?.trim();
+  return override ? path.resolve(override) : PROJECTS_DIR;
+}
+
+export function getWorkspaceStatePath(): string {
+  return path.join(getProjectsDir(), ".local", "workspace.json");
+}
+
 export interface ProjectFocusState {
   clip: string;
   frame: number;
@@ -79,7 +88,7 @@ function sanitizeBranchName(raw: string): string {
 }
 
 export function getProjectDir(projectId: string): string {
-  return path.join(PROJECTS_DIR, sanitizeProjectId(projectId));
+  return path.join(getProjectsDir(), sanitizeProjectId(projectId));
 }
 
 export function getProjectMetaPath(projectId: string): string {
@@ -159,12 +168,13 @@ function writeProjectMetaRaw(meta: ProjectMeta): ProjectMeta {
 }
 
 function listProjectIdsRaw(): string[] {
-  if (!fs.existsSync(PROJECTS_DIR)) return [];
-  const entries = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true });
+  const projectsDir = getProjectsDir();
+  if (!fs.existsSync(projectsDir)) return [];
+  const entries = fs.readdirSync(projectsDir, { withFileTypes: true });
   const ids: string[] = [];
   for (const ent of entries) {
     if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
-    if (fs.existsSync(path.join(PROJECTS_DIR, ent.name, "project.json"))) {
+    if (fs.existsSync(path.join(projectsDir, ent.name, "project.json"))) {
       ids.push(ent.name);
     }
   }
@@ -206,9 +216,10 @@ function classifyLegacyClip(clipName: string): { projectId: string; folder?: str
 }
 
 function readWorkspaceStateRaw(): WorkspaceLocalState {
+  const wsPath = getWorkspaceStatePath();
   try {
-    if (fs.existsSync(WORKSPACE_STATE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(WORKSPACE_STATE_PATH, "utf8")) as Partial<WorkspaceLocalState>;
+    if (fs.existsSync(wsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(wsPath, "utf8")) as Partial<WorkspaceLocalState>;
       if (parsed && typeof parsed.activeProject === "string") {
         return {
           activeProject: parsed.activeProject,
@@ -223,7 +234,7 @@ function readWorkspaceStateRaw(): WorkspaceLocalState {
 }
 
 function writeWorkspaceStateRaw(state: WorkspaceLocalState): void {
-  atomicWriteText(WORKSPACE_STATE_PATH, JSON.stringify(state, null, 2));
+  atomicWriteText(getWorkspaceStatePath(), JSON.stringify(state, null, 2));
 }
 
 const LEGACY_PROJECT_SEEDS: Record<
@@ -260,10 +271,11 @@ export function ensureProjectsInitialized(): void {
   const existingIds = listProjectIdsRaw();
   if (existingIds.length > 0) return;
 
-  fs.mkdirSync(PROJECTS_DIR, { recursive: true });
-  const legacyFiles = fs.existsSync(CLIPS_DIR)
-    ? fs.readdirSync(CLIPS_DIR).filter((f) => f.endsWith(".moonanim.json"))
-    : [];
+  fs.mkdirSync(getProjectsDir(), { recursive: true });
+  const legacyFiles =
+    !process.env.ANIM_STUDIO_PROJECTS_DIR?.trim() && fs.existsSync(CLIPS_DIR)
+      ? fs.readdirSync(CLIPS_DIR).filter((f) => f.endsWith(".moonanim.json"))
+      : [];
 
   if (legacyFiles.length === 0) {
     const now = new Date().toISOString();
@@ -514,12 +526,16 @@ export function deleteProject(projectId: string): { deleted: boolean; nextActive
 
   fs.rmSync(getProjectDir(cleanId), { recursive: true, force: true });
   const ws = readWorkspaceStateRaw();
+  const hadFocus = cleanId in ws.focusByProject;
   delete ws.focusByProject[cleanId];
   const remaining = listProjectIdsRaw().sort();
-  if (ws.activeProject === cleanId || !remaining.includes(ws.activeProject)) {
+  const needActiveSwitch = ws.activeProject === cleanId || !remaining.includes(ws.activeProject);
+  if (needActiveSwitch) {
     ws.activeProject = remaining[0];
   }
-  writeWorkspaceStateRaw(ws);
+  if (hadFocus || needActiveSwitch) {
+    writeWorkspaceStateRaw(ws);
+  }
   return { deleted: true, nextActiveProjectId: ws.activeProject };
 }
 

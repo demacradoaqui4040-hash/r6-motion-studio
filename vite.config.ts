@@ -11,8 +11,8 @@ export default defineConfig({
   server: {
     port: 5173,
     watch: {
-      // Saving clips, focus metadata, or snapshot PNGs must never trigger Vite full-page reloads.
-      ignored: ["**/clips/**", "**/snapshots/**", "**/dist/**"],
+      // Saving clips, focus metadata, rotoscope cache, or snapshot PNGs must never trigger Vite full-page reloads.
+      ignored: ["**/clips/**", "**/projects/**", "**/snapshots/**", "**/dist/**"],
     },
     proxy: {
       "/api": "http://127.0.0.1:4177",

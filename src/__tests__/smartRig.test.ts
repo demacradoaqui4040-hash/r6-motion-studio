@@ -6,6 +6,7 @@ import {
   exportClipToRbxmx,
 } from "../shared/exporters.js";
 import {
+  applyAutoShouldersToClip,
   applyHeadLookAtToClip,
   applyOverlapStagger,
   applySoftArmClearance,
@@ -13,6 +14,7 @@ import {
   completeMirrorCycleLR,
   computeCenterOfMass,
   createRestPose,
+  delayArmsBehindShoulders,
   detectSelfCollisions,
   evaluateClipPose,
   evaluateFK,
@@ -22,10 +24,15 @@ import {
   polishAnimeClip,
   reattachLimbSockets,
   resolveKeyframeTangentHandles,
+  scaleClipDuration,
+  solveHeadLookAt,
   solveInteractiveFloorConstraint,
   solveShoulderTwist,
+  solveSmartHeadStabilize,
+  stabilizeHeadAcrossClip,
   type FloorConstraintAnchors,
 } from "../shared/kinematics.js";
+import { eulerXYZDegFromQuat, quatFromEulerXYZDeg } from "../shared/math3d.js";
 import type { RigClip } from "../shared/types.js";
 
 test("Smart Follow moves feet naturally with Torso without detaching from hips", () => {
@@ -541,7 +548,14 @@ test("Head Look-At & applyHeadLookAtToClip keep gaze fixed on world target acros
     },
   };
   const looked = applyHeadLookAtToClip(clip, target);
-  assert.equal(looked.tracks.Head?.length, 2);
+  assert.ok((looked.tracks.Head?.length ?? 0) >= 2 && (looked.tracks.Head?.length ?? 0) <= 5);
+  const fk6 = evaluateFK(evaluateClipPose(looked, 6));
+  const dx6 = target[0] - fk6.Head.center[0];
+  const dy6 = target[1] - fk6.Head.center[1];
+  const dz6 = target[2] - fk6.Head.center[2];
+  const dLen6 = Math.hypot(dx6, dy6, dz6);
+  const dot6 = (fk6.Head.forward[0] * dx6 + fk6.Head.forward[1] * dy6 + fk6.Head.forward[2] * dz6) / dLen6;
+  assert.ok(dot6 > 0.995, `Expected clip mid-arc f6 Head pointed at target, dot=${dot6}`);
   const fk12 = evaluateFK(evaluateClipPose(looked, 12));
   const dx = target[0] - fk12.Head.center[0];
   const dy = target[1] - fk12.Head.center[1];
@@ -760,4 +774,365 @@ test("polishAnimeClip preserves Extreme Lock poses & Constant hitstops while upg
     (h) => (h.partA === "Left Arm" || h.partA === "Right Arm") && h.partB === "Torso"
   );
   assert.equal(armHits.length, 0);
+});
+
+test("Smart Head v2: Look-At is strictly idempotent, gimbal-roll-free, and 360-degree owl-neck safe", () => {
+  // 1) Idempotency on a close target (zero forward/back feedback oscillation across 10 iterations)
+  let pose = createRestPose();
+  pose.Torso.rotDeg = [-28, 18, 6];
+  const closeTarget: [number, number, number] = [0.6, 5.1, -1.8];
+  const firstRot = solveHeadLookAt(pose, closeTarget);
+  pose.Head.rotDeg = [...firstRot];
+  for (let i = 0; i < 10; i++) {
+    const nextRot = solveHeadLookAt(pose, closeTarget);
+    assert.deepEqual(nextRot, firstRot, `Iteration ${i} oscillated: ${nextRot} vs ${firstRot}`);
+    pose.Head.rotDeg = [...nextRot];
+  }
+
+  // 2) Elevated side target: accurate gaze dot + near-zero world horizon roll
+  const sidePose = createRestPose();
+  const sideTarget: [number, number, number] = [6, 7, -3];
+  sidePose.Head.rotDeg = solveHeadLookAt(sidePose, sideTarget);
+  const sideFk = evaluateFK(sidePose);
+  const dx = sideTarget[0] - sideFk.Head.center[0];
+  const dy = sideTarget[1] - sideFk.Head.center[1];
+  const dz = sideTarget[2] - sideFk.Head.center[2];
+  const len = Math.hypot(dx, dy, dz);
+  const gazeDot = (sideFk.Head.forward[0] * dx + sideFk.Head.forward[1] * dy + sideFk.Head.forward[2] * dz) / len;
+  assert.ok(gazeDot > 0.99, `Expected side gazeDot > 0.99, got ${gazeDot}`);
+  assert.ok(Math.abs(sideFk.Head.right[1]) < 0.05, `Expected near-zero roll right[1], got ${sideFk.Head.right[1]}`);
+
+  // 3) Full 360-degree sweep around character in 5-degree steps: C1 continuous, no owl neck, always upright
+  const rest = createRestPose();
+  let prevFwd: [number, number, number] | null = null;
+  for (let deg = 0; deg <= 360; deg += 5) {
+    const rad = (deg * Math.PI) / 180;
+    const tgt: [number, number, number] = [Math.sin(rad) * 5, 4.5, -Math.cos(rad) * 5];
+    const p = createRestPose();
+    p.Head.rotDeg = solveHeadLookAt(p, tgt);
+    const fk = evaluateFK(p);
+    assert.ok(fk.Head.up[1] > 0.5, `Head flipped upside down at ${deg} deg (up[1]=${fk.Head.up[1]})`);
+    const localYaw = Math.abs((Math.atan2(-fk.Head.forward[0], -fk.Head.forward[2]) * 180) / Math.PI);
+    assert.ok(localYaw <= 85, `Owl-neck exceeded 85 deg at ${deg} deg (yaw=${localYaw})`);
+    if (prevFwd) {
+      const stepDot =
+        prevFwd[0] * fk.Head.forward[0] + prevFwd[1] * fk.Head.forward[1] + prevFwd[2] * fk.Head.forward[2];
+      const stepDeg = (Math.acos(Math.max(-1, Math.min(1, stepDot))) * 180) / Math.PI;
+      assert.ok(stepDeg < 22, `Discontinuous head jump of ${stepDeg.toFixed(1)} deg at ${deg} deg`);
+    }
+    prevFwd = fk.Head.forward;
+  }
+});
+
+test("Smart Head v2: Auto-Cabeza quaternion stabilization stays smooth through +-90 deg Torso yaw", () => {
+  let prevRot: [number, number, number] = [0, 0, 0];
+  let prevHeadFwd: [number, number, number] | null = null;
+  let prevYaw: number | null = null;
+  for (const yaw of [75, 85, 89, 90, 91, 95, 105]) {
+    const baseHeadQ = quatFromEulerXYZDeg([0, 0, 0]);
+    const candTorsoQ = quatFromEulerXYZDeg([-12, yaw, 4]);
+    const rot = solveSmartHeadStabilize(baseHeadQ, candTorsoQ, prevRot, 0.06);
+    const pose = createRestPose();
+    pose.Torso.rotDeg = [-12, yaw, 4];
+    pose.Head.rotDeg = rot;
+    const fk = evaluateFK(pose);
+    if (prevHeadFwd && prevYaw !== null) {
+      const stepDot =
+        prevHeadFwd[0] * fk.Head.forward[0] +
+        prevHeadFwd[1] * fk.Head.forward[1] +
+        prevHeadFwd[2] * fk.Head.forward[2];
+      const stepDeg = (Math.acos(Math.max(-1, Math.min(1, stepDot))) * 180) / Math.PI;
+      const dTorso = yaw - prevYaw;
+      assert.ok(
+        stepDeg <= dTorso + 1.5,
+        `Gimbal spike ${stepDeg.toFixed(2)} deg for ${dTorso} deg Torso step at yaw=${yaw}`
+      );
+    }
+    prevYaw = yaw;
+    prevRot = rot;
+    prevHeadFwd = fk.Head.forward;
+  }
+});
+
+test("Smart Head v2: sprint with Constant key, floor dip, and noisy Head keys polishes & stabilizes with 0 flicker", () => {
+  // Mirrors real ego-sprint failure conditions: -42 deg forward lean, Constant key at f30,
+  // deep leg stride dipping below Y=0 between Torso keys, and 1-frame Head jitter spikes.
+  const sprintClip: RigClip = {
+    version: 1,
+    name: "ego-sprint-flicker-repro",
+    rig: "R6",
+    fps: 60,
+    durationFrames: 32,
+    loop: true,
+    tracks: {
+      Torso: [
+        { frame: 0, pos: [0, -0.48, 0.19], rotDeg: [-41.6, -5, -2], easing: "Bezier", direction: "InOut" },
+        { frame: 8, pos: [0, -0.64, 0.18], rotDeg: [-41.8, 4.2, 1.8], easing: "Bezier", direction: "InOut" },
+        { frame: 16, pos: [0, -0.48, 0.19], rotDeg: [-41.6, 7.7, 1.1], easing: "Bezier", direction: "InOut" },
+        { frame: 24, pos: [0, -0.64, 0.18], rotDeg: [-41.8, -4.2, -1.8], easing: "Bezier", direction: "InOut" },
+        { frame: 30, pos: [0, -0.48, 0.19], rotDeg: [-41.7, -2.2, -1.9], easing: "Constant", direction: "InOut" },
+        { frame: 32, pos: [0, -0.48, 0.19], rotDeg: [-41.6, -5, -2], easing: "Bezier", direction: "InOut" },
+      ],
+      Head: [
+        { frame: 0, rotDeg: [38.7, 5.6, -1.6], easing: "Bezier", direction: "Out" },
+        { frame: 17, rotDeg: [36.0, -7.0, 3.2], easing: "Bezier", direction: "Out" },
+        { frame: 18, rotDeg: [42.3, -6.3, 2.8], easing: "Bezier", direction: "Out" },
+        { frame: 19, rotDeg: [36.3, -6.0, 0.8], easing: "Bezier", direction: "Out" },
+        { frame: 26, rotDeg: [40.6, 4.6, -1.4], easing: "Bezier", direction: "Out" },
+        { frame: 29, rotDeg: [36.0, 4.7, -1.0], easing: "Bezier", direction: "Out" },
+        { frame: 32, rotDeg: [39.0, 5.6, -1.6], easing: "Bezier", direction: "Out" },
+      ],
+      "Left Leg": [
+        { frame: 0, pos: [0, -0.52, 0], rotDeg: [-81, 0, 7], easing: "Bezier", direction: "InOut" },
+        { frame: 13, pos: [0, 0.64, -0.38], rotDeg: [87, 0, 2], easing: "Bezier", direction: "InOut" },
+        { frame: 18, pos: [0, -0.55, 0], rotDeg: [-30, 0, 5], easing: "Bezier", direction: "InOut" },
+        { frame: 32, pos: [0, -0.52, 0], rotDeg: [-81, 0, 7], easing: "Bezier", direction: "InOut" },
+      ],
+      "Right Leg": [
+        { frame: 0, pos: [0, 0.67, -0.5], rotDeg: [76, 5, -5], easing: "Bezier", direction: "InOut" },
+        { frame: 16, pos: [0, -0.5, 0], rotDeg: [-81, 0, -9], easing: "Bezier", direction: "InOut" },
+        { frame: 26, pos: [0, 0.9, -0.38], rotDeg: [45, 0, -2], easing: "Bezier", direction: "InOut" },
+        { frame: 32, pos: [0, 0.67, -0.5], rotDeg: [76, 5, -5], easing: "Bezier", direction: "InOut" },
+      ],
+    },
+  };
+
+  const assertSmoothHead = (c: RigClip, label: string) => {
+    let prevFwd: [number, number, number] | null = null;
+    for (let f = 0; f <= c.durationFrames; f++) {
+      const fk = evaluateFK(evaluateClipPose(c, f));
+      if (prevFwd) {
+        const dot =
+          prevFwd[0] * fk.Head.forward[0] + prevFwd[1] * fk.Head.forward[1] + prevFwd[2] * fk.Head.forward[2];
+        const stepDeg = (Math.acos(Math.max(-1, Math.min(1, dot))) * 180) / Math.PI;
+        assert.ok(stepDeg < 2.5, `${label} flickered ${stepDeg.toFixed(2)} deg at f${f}`);
+      }
+      prevFwd = fk.Head.forward;
+    }
+    const p0 = evaluateClipPose(c, 0);
+    const pEnd = evaluateClipPose(c, c.durationFrames);
+    assert.deepEqual(pEnd.Head.rotDeg, p0.Head.rotDeg, `${label} loop seam Head mismatch`);
+  };
+
+  const stabilized = stabilizeHeadAcrossClip(sprintClip, { mode: "horizon" });
+  assertSmoothHead(stabilized, "stabilizeHeadAcrossClip(horizon)");
+
+  const flowLook = polishAnimeClip(sprintClip, {
+    preset: "flow",
+    intensity: 0.75,
+    headLookAtTarget: [0, 4.4, -4.5],
+  });
+  assertSmoothHead(flowLook, "polishAnimeClip(flow + Look-At)");
+
+  const animeHorizon = polishAnimeClip(sprintClip, {
+    preset: "anime",
+    intensity: 0.8,
+    stabilizeHead: true,
+  });
+  assertSmoothHead(animeHorizon, "polishAnimeClip(anime + stabilizeHead)");
+});
+
+test("Auto-Hombro couples arm swing with clavicle push/shrug, chest follow, locked legs & clean return", () => {
+  const rest = createRestPose();
+  const restFk = evaluateFK(rest);
+
+  const forwardArm = solveInteractiveFloorConstraint(
+    rest,
+    "Right Arm",
+    { rotDeg: [65, 0, 8] },
+    undefined,
+    { floorY: 0, hipPivot: true, stabilizeHead: true, autoShoulder: true }
+  );
+  assert.ok(forwardArm["Right Arm"].pos[2] < -0.1, `Expected -Z clavicle protraction, got ${forwardArm["Right Arm"].pos[2]}`);
+  assert.ok(forwardArm.Torso.rotDeg[1] > 4, `Expected gentle +Y chest follow, got ${forwardArm.Torso.rotDeg[1]}`);
+
+  const overhead = solveInteractiveFloorConstraint(
+    rest,
+    "Right Arm",
+    { rotDeg: [130, 0, 20] },
+    undefined,
+    { floorY: 0, hipPivot: true, stabilizeHead: true, autoShoulder: true }
+  );
+  assert.ok(overhead["Right Arm"].pos[1] > 0.08, `Expected overhead clavicle shrug +Y, got ${overhead["Right Arm"].pos[1]}`);
+
+  // Legs must remain 100% locked in world space when chest follows
+  const fwdFk = evaluateFK(forwardArm);
+  for (const leg of ["Left Leg", "Right Leg"] as const) {
+    const drift = Math.hypot(
+      fwdFk[leg].tipWorld[0] - restFk[leg].tipWorld[0],
+      fwdFk[leg].tipWorld[1] - restFk[leg].tipWorld[1],
+      fwdFk[leg].tipWorld[2] - restFk[leg].tipWorld[2]
+    );
+    assert.ok(drift < 0.005, `Expected ${leg} locked in world space, moved ${drift}`);
+  }
+
+  // Returning to rest cleanly zeroes clavicle & chest
+  const backToRest = solveInteractiveFloorConstraint(
+    forwardArm,
+    "Right Arm",
+    { rotDeg: [0, 0, 0] },
+    undefined,
+    { floorY: 0, hipPivot: true, stabilizeHead: true, autoShoulder: true }
+  );
+  assert.ok(Math.abs(backToRest["Right Arm"].pos[2]) < 0.005);
+  assert.ok(Math.abs(backToRest.Torso.rotDeg[1]) < 0.05);
+});
+
+test("applyAutoShouldersToClip & scaleClipDuration keep poses intact, zero clipping, and scale proportionally", () => {
+  const walkClip: RigClip = {
+    version: 1,
+    name: "walk-cycle",
+    rig: "R6",
+    fps: 60,
+    durationFrames: 30,
+    loop: true,
+    tracks: {
+      Torso: [
+        { frame: 0, pos: [0, -0.05, 0], rotDeg: [-6, 0, 0], easing: "Bezier", direction: "InOut" },
+        { frame: 15, pos: [0, -0.05, 0], rotDeg: [-6, 0, 0], easing: "Bezier", direction: "InOut" },
+        { frame: 30, pos: [0, -0.05, 0], rotDeg: [-6, 0, 0], easing: "Bezier", direction: "InOut" },
+      ],
+      "Right Arm": [
+        { frame: 0, rotDeg: [42, 0, 5], easing: "Bezier", direction: "InOut", rotTangents: { mode: "free", in: [{ dt: -5, dv: 0 }, { dt: -5, dv: 0 }, { dt: -5, dv: 0 }], out: [{ dt: 5, dv: -20 }, { dt: 5, dv: 0 }, { dt: 5, dv: 0 }] } },
+        { frame: 15, rotDeg: [-36, 0, 5], easing: "Bezier", direction: "InOut" },
+        { frame: 30, rotDeg: [42, 0, 5], easing: "Bezier", direction: "InOut" },
+      ],
+      "Left Arm": [
+        { frame: 0, rotDeg: [-36, 0, -5], easing: "Bezier", direction: "InOut" },
+        { frame: 15, rotDeg: [42, 0, -5], easing: "Bezier", direction: "InOut" },
+        { frame: 30, rotDeg: [-36, 0, -5], easing: "Bezier", direction: "InOut" },
+      ],
+    },
+    markers: [{ frame: 15, label: "Step", kind: "footstep" }],
+  };
+
+  const coupled = applyAutoShouldersToClip(walkClip, { strength: 1.0, leadFrames: 2 });
+  // Authored arm rotations remain untouched
+  assert.deepEqual(coupled.tracks["Right Arm"]?.[0].rotDeg, [42, 0, 5]);
+  assert.deepEqual(coupled.tracks["Right Arm"]?.[1].rotDeg, [-36, 0, 5]);
+  // Clavicle offsets added smoothly & loop seam closed
+  assert.ok((coupled.tracks["Right Arm"]?.[0].pos?.[2] ?? 0) < -0.08);
+  assert.deepEqual(coupled.tracks["Right Arm"]?.[2].pos, coupled.tracks["Right Arm"]?.[0].pos);
+  // Subtle chest follow generated on flat Torso
+  assert.ok((coupled.tracks.Torso?.[0].rotDeg[1] ?? 0) > 3);
+  assert.deepEqual(coupled.tracks.Torso?.[2], { ...coupled.tracks.Torso?.[2], rotDeg: coupled.tracks.Torso?.[0].rotDeg });
+  // Zero arm-torso ribcage clipping
+  const hits = detectSelfCollisions(evaluateFK(evaluateClipPose(coupled, 0))).filter(
+    (h) => (h.partA === "Left Arm" || h.partA === "Right Arm") && h.partB === "Torso"
+  );
+  assert.equal(hits.length, 0);
+
+  // Proportional tempo scale 30f -> 45f (1.5x slower)
+  const slower = scaleClipDuration(coupled, 45);
+  assert.equal(slower.durationFrames, 45);
+  assert.deepEqual(slower.tracks["Right Arm"]?.map((k) => k.frame), [0, 23, 45]);
+  assert.equal(slower.tracks["Right Arm"]?.[0].rotTangents?.out?.[0].dt, 7.5);
+  assert.equal(slower.markers?.[0].frame, 23);
+  assert.deepEqual(evaluateClipPose(slower, 0), evaluateClipPose(slower, 45));
+
+  // Flow polish auto-enables loop + closes missing f[dur] endpoint cleanly
+  const unclosedLoop: RigClip = {
+    version: 1,
+    name: "unclosed-flow",
+    rig: "R6",
+    fps: 60,
+    durationFrames: 24,
+    loop: false,
+    tracks: {
+      Torso: [
+        { frame: 0, rotDeg: [-15, 10, 0], easing: "Linear", direction: "Out" },
+        { frame: 12, rotDeg: [-15, -10, 0], easing: "Linear", direction: "Out" },
+      ],
+    },
+  };
+  const flowed = polishAnimeClip(unclosedLoop, { preset: "flow", intensity: 0.75 });
+  assert.equal(flowed.loop, true);
+  assert.equal(flowed.tracks.Torso?.[flowed.tracks.Torso.length - 1].frame, 24);
+  assert.deepEqual(evaluateClipPose(flowed, 0), evaluateClipPose(flowed, 24));
+});
+
+test("delayArmsBehindShoulders lags arms behind leading shoulders cleanly on loop and non-loop clips", () => {
+  const loopClip: RigClip = {
+    name: "arm-lag-walk",
+    fps: 30,
+    durationFrames: 24,
+    loop: true,
+    priority: "Movement",
+    updatedAt: new Date(0).toISOString(),
+    tracks: {
+      Torso: [
+        { frame: 0, rotDeg: [0, 12, 0], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+        { frame: 12, rotDeg: [0, -12, 0], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+        { frame: 24, rotDeg: [0, 12, 0], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+      ],
+      Head: [
+        { frame: 0, rotDeg: [0, -8, 0], easing: "Cubic", direction: "InOut" },
+        { frame: 24, rotDeg: [0, -8, 0], easing: "Cubic", direction: "InOut" },
+      ],
+      "Left Leg": [
+        { frame: 0, rotDeg: [-30, 0, 0], easing: "Cubic", direction: "InOut" },
+        { frame: 12, rotDeg: [30, 0, 0], easing: "Cubic", direction: "InOut" },
+        { frame: 24, rotDeg: [-30, 0, 0], easing: "Cubic", direction: "InOut" },
+      ],
+      "Left Arm": [
+        { frame: 0, pos: [0, 0.08, -0.14], rotDeg: [45, 0, -8], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+        { frame: 12, pos: [0, 0.08, 0.14], rotDeg: [-45, 0, -8], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+        { frame: 24, pos: [0, 0.08, -0.14], rotDeg: [45, 0, -8], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+      ],
+      "Right Arm": [
+        { frame: 0, pos: [0, 0.08, 0.14], rotDeg: [-45, 0, 8], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+        { frame: 12, pos: [0, 0.08, -0.14], rotDeg: [45, 0, 8], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+        { frame: 24, pos: [0, 0.08, 0.14], rotDeg: [-45, 0, 8], easing: "Bezier", direction: "InOut", rotTangents: { mode: "auto_clamped" } },
+      ],
+    },
+  };
+
+  const lagged = delayArmsBehindShoulders(loopClip, 2);
+  const stripUndefined = (v: unknown) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(stripUndefined(lagged.tracks.Torso), stripUndefined(loopClip.tracks.Torso));
+  assert.deepEqual(stripUndefined(lagged.tracks.Head), stripUndefined(loopClip.tracks.Head));
+  assert.deepEqual(stripUndefined(lagged.tracks["Left Leg"]), stripUndefined(loopClip.tracks["Left Leg"]));
+
+  // Leading shoulder clavicle pos remains synced at f0 ahead of arm peak at f2
+  const f0 = evaluateClipPose(lagged, 0)["Left Arm"];
+  const f2 = evaluateClipPose(lagged, 2)["Left Arm"];
+  assert.ok(Math.abs(f0.pos[2] - -0.14) < 0.01, `expected leading shoulder pos z ~ -0.14 at f0, got ${f0.pos[2]}`);
+  assert.ok(f2.rotDeg[0] > 40 && f2.rotDeg[0] > f0.rotDeg[0], `expected delayed arm peak at f2 (${f2.rotDeg[0]}) > f0 (${f0.rotDeg[0]})`);
+
+  // Seamless loop seam closure Pose(0) === Pose(24)
+  assert.deepEqual(evaluateClipPose(lagged, 0), evaluateClipPose(lagged, 24));
+
+  // No ribcage clipping on delayed frames
+  for (const probeFrame of [0, 2, 12, 14]) {
+    const collisions = detectSelfCollisions(evaluateFK(evaluateClipPose(lagged, probeFrame)));
+    const torsoClip = collisions.some(
+      (c) => (c.a === "Torso" && (c.b === "Left Arm" || c.b === "Right Arm")) ||
+             (c.b === "Torso" && (c.a === "Left Arm" || c.a === "Right Arm"))
+    );
+    assert.equal(torsoClip, false, `unexpected torso-arm collision at frame ${probeFrame}`);
+  }
+
+  // Non-loop clip keeps f0 anchored while shifting subsequent peaks by +1f
+  const nonLoopClip: RigClip = {
+    name: "arm-lag-strike",
+    fps: 30,
+    durationFrames: 12,
+    loop: false,
+    priority: "Action",
+    updatedAt: new Date(0).toISOString(),
+    tracks: {
+      "Right Arm": [
+        { frame: 0, rotDeg: [0, 0, 8], easing: "Cubic", direction: "InOut" },
+        { frame: 4, rotDeg: [70, 0, 8], easing: "Cubic", direction: "InOut" },
+        { frame: 12, rotDeg: [0, 0, 8], easing: "Cubic", direction: "InOut" },
+      ],
+    },
+  };
+  const shiftedNonLoop = delayArmsBehindShoulders(nonLoopClip, 1);
+  const keys = shiftedNonLoop.tracks["Right Arm"] ?? [];
+  assert.equal(keys[0]?.frame, 0);
+  const f4 = evaluateClipPose(shiftedNonLoop, 4)["Right Arm"];
+  const f5 = evaluateClipPose(shiftedNonLoop, 5)["Right Arm"];
+  assert.ok(f5.rotDeg[0] > 60 && f5.rotDeg[0] > f4.rotDeg[0], `expected delayed non-loop peak at f5 (${f5.rotDeg[0]}) > f4 (${f4.rotDeg[0]})`);
+  assert.ok(f4.pos.some((v) => Math.abs(v) > 1e-3), "expected synthesized leading shoulder pos at original peak f4");
 });

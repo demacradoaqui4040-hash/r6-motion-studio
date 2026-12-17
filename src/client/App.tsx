@@ -3,12 +3,14 @@ import { useEffect, useRef, useState } from "react";
 import { R6_HIERARCHY_ORDER } from "../shared/rigSchema.js";
 import { InspectorPanel } from "./components/InspectorPanel.js";
 import { ProjectModal } from "./components/ProjectModal.js";
+import { RotoscopeDrawer } from "./components/RotoscopeDrawer.js";
 import { StudioErrorBoundary } from "./components/StudioErrorBoundary.js";
 import { TimelinePanel } from "./components/TimelinePanel.js";
 import { TopCommandBar } from "./components/TopCommandBar.js";
 import { VersionDrawer } from "./components/VersionDrawer.js";
 import { ViewportStage } from "./components/ViewportStage.js";
 import { getStrings } from "./state/i18n.js";
+import { DEFAULT_ROTOSCOPE_STATE, type RotoscopeLandmarkKey, type RotoscopeState } from "./state/rotoscopeTypes.js";
 import { isSnapshotRoute } from "./state/sessionStorage.js";
 import { useStudioStore } from "./state/useStudioStore.js";
 
@@ -24,6 +26,8 @@ export function App() {
   storeRef.current = store;
 
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const [rotoOpen, setRotoOpen] = useState(false);
+  const [rotoscope, setRotoscope] = useState<RotoscopeState>(DEFAULT_ROTOSCOPE_STATE);
   const [projectOpen, setProjectOpen] = useState(false);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [checkpointLabel, setCheckpointLabel] = useState("");
@@ -167,6 +171,13 @@ export function App() {
       } else if ((e.key === "g" || e.key === "G") && !e.altKey) {
         e.preventDefault();
         s.setOverlays((o) => ({ ...o, ghosts: !o.ghosts }));
+      } else if ((e.key === "b" || e.key === "B") && !e.altKey && !mod) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          s.setOverlays((o) => ({ ...o, xrayRig: !o.xrayRig }));
+        } else {
+          s.setOverlays((o) => ({ ...o, bones: !o.bones }));
+        }
       } else if (e.key === "f" || e.key === "F") {
         e.preventDefault();
         s.triggerCameraPreset("focus");
@@ -207,15 +218,39 @@ export function App() {
         {!snapshotMode && (
           <TopCommandBar
             store={store}
-            onOpenVersions={() => setVersionsOpen((v) => !v)}
+            onOpenVersions={() => {
+              setRotoOpen(false);
+              setVersionsOpen((v) => !v);
+            }}
             onOpenProject={() => setProjectOpen(true)}
+            onOpenRotoscope={() => {
+              setVersionsOpen(false);
+              setRotoOpen((v) => !v);
+            }}
             versionsOpen={versionsOpen}
+            rotoscopeOpen={rotoOpen}
+            rotoscopeActive={Boolean(rotoscope.session && rotoscope.visible)}
           />
         )}
 
         <div className="flex-1 flex min-h-0 min-w-0 relative">
           <StudioErrorBoundary scopeLabel="Viewport 3D" getBackupClip={store.getLatestClip}>
-            <ViewportStage store={store} />
+            <ViewportStage
+              store={store}
+              rotoscope={rotoscope}
+              onUpdatePin={(videoFrame: number, key: RotoscopeLandmarkKey, pt: [number, number]) => {
+                setRotoscope((prev) => ({
+                  ...prev,
+                  pinsByFrame: {
+                    ...prev.pinsByFrame,
+                    [videoFrame]: {
+                      ...(prev.pinsByFrame[videoFrame] ?? {}),
+                      [key]: pt,
+                    },
+                  },
+                }));
+              }}
+            />
           </StudioErrorBoundary>
           {!snapshotMode && store.showInspector && <InspectorPanel store={store} />}
           {!snapshotMode && (
@@ -223,6 +258,15 @@ export function App() {
               open={versionsOpen}
               onClose={() => setVersionsOpen(false)}
               store={store}
+            />
+          )}
+          {!snapshotMode && (
+            <RotoscopeDrawer
+              open={rotoOpen}
+              onClose={() => setRotoOpen(false)}
+              store={store}
+              rotoscope={rotoscope}
+              setRotoscope={setRotoscope}
             />
           )}
         </div>

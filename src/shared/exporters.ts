@@ -1,5 +1,13 @@
+import {
+  cloneChannelTangents,
+  pruneLostBezierSegmentTangents,
+  resolveKeyframeTangentRetention,
+  retainChannelTangentsForKeyframe,
+  sanitizeAlignedMissingSide,
+} from "./keyframeOps.js";
 import { evaluateClipPose } from "./kinematics.js";
 import {
+  add3,
   eulerXYZDegFromQuat,
   quatConjugate,
   quatFromEulerXYZDeg,
@@ -11,12 +19,14 @@ import {
 } from "./math3d.js";
 import { R6_HIERARCHY_ORDER, R6_JOINTS } from "./rigSchema.js";
 import type {
+  ChannelTangents,
   CombatMarker,
   EasingDirection,
   EasingStyle,
   JointName,
   Keyframe,
   MarkerKind,
+  PoseValues,
   Quat,
   RigClip,
   Vec3,
@@ -32,6 +42,7 @@ const ROBLOX_EASING_BY_ID: Record<number, EasingStyle> = {
   2: "Elastic",
   3: "Cubic",
   4: "Bounce",
+  5: "Cubic", // Roblox PoseEasingStyle.CubicV2
 };
 
 const ROBLOX_DIR_BY_ID: Record<number, EasingDirection> = {
@@ -254,52 +265,180 @@ function toMotor6DTransform(joint: JointName, pos: Vec3, rotDeg: Vec3): { pos: V
   return { pos: localPos, quat: rotJoint };
 }
 
-function collectClipFrames(clip: RigClip, mode: "none" | "spline" | "nonNativeRoblox"): number[] {
-  const allFramesSet = new Set<number>([0, clip.durationFrames]);
+const LUAU_NATIVE_EASINGS = new Set<EasingStyle>([
+  "Linear",
+  "Constant",
+  "Sine",
+  "Quad",
+  "Cubic",
+  "Quart",
+  "Back",
+  "Elastic",
+  "Bounce",
+]);
+
+const ROBLOX_NATIVE_EASINGS = new Set<EasingStyle>([
+  "Linear",
+  "Constant",
+  "Elastic",
+  "Cubic",
+  "Bounce",
+]);
+
+interface ResolvedTrackSpan {
+  dest: Keyframe;
+  isSplit: boolean;
+  isLoopWrap: boolean;
+}
+
+/** Resolves the active destination keyframe governing elementary span [fA, fB] (including loop wrap-around). */
+function resolveTrackSegmentForSpan(
+  sorted: Keyframe[],
+  fA: number,
+  fB: number,
+  loop: boolean,
+  durationFrames: number
+): ResolvedTrackSpan | null {
+  if (sorted.length < 2 || fB <= fA) return null;
+
+  let prev: Keyframe | undefined;
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    if (sorted[i].frame <= fA) {
+      prev = sorted[i];
+      break;
+    }
+  }
+  const next = sorted.find((k) => k.frame >= fB);
+  if (prev && next) {
+    return {
+      dest: next,
+      isSplit: prev.frame < fA || next.frame > fB,
+      isLoopWrap: false,
+    };
+  }
+
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  if (loop && durationFrames > last.frame && first.frame < last.frame) {
+    if (fA >= last.frame) {
+      return {
+        dest: first,
+        isSplit: last.frame < fA || first.frame > 0 || fB < durationFrames,
+        isLoopWrap: true,
+      };
+    }
+    if (fB <= first.frame) {
+      return {
+        dest: first,
+        isSplit: true,
+        isLoopWrap: true,
+      };
+    }
+  }
+
+  return null;
+}
+
+function isNonZeroTransform(v?: { pos?: Vec3; rotDeg?: Vec3 }): boolean {
+  if (!v) return false;
+  const p = v.pos;
+  const r = v.rotDeg;
+  return (
+    (Boolean(p) && (Math.abs(p![0]) > 1e-6 || Math.abs(p![1]) > 1e-6 || Math.abs(p![2]) > 1e-6)) ||
+    (Boolean(r) && (Math.abs(r![0]) > 1e-6 || Math.abs(r![1]) > 1e-6 || Math.abs(r![2]) > 1e-6))
+  );
+}
+
+function hasNonZeroHrp(clip: RigClip): boolean {
+  return Boolean(clip.tracks.HumanoidRootPart?.some((k) => isNonZeroTransform(k)));
+}
+
+/**
+ * Roblox R6 rigs have no Motor6D on HumanoidRootPart (RootJoint drives HumanoidRootPart -> Torso).
+ * `.moonanim.json` preserves HumanoidRootPart tracks untouched, while Roblox exports fold any
+ * non-zero HumanoidRootPart transform rigidly into Torso so RootJoint reproduces the exact world FK pose.
+ */
+function composeRootIntoTorsoPose(pose: PoseValues): PoseValues {
+  const hrp = pose.HumanoidRootPart;
+  if (!isNonZeroTransform(hrp)) return pose;
+  const qHrp = quatFromEulerXYZDeg(hrp.rotDeg);
+  const qTorso = quatFromEulerXYZDeg(pose.Torso.rotDeg);
+  const qCombined = quatNorm(quatMul(qHrp, qTorso));
+  const posCombined = add3(hrp.pos, quatRotateVec3(qHrp, pose.Torso.pos));
+  return {
+    ...pose,
+    HumanoidRootPart: { pos: [0, 0, 0], rotDeg: [0, 0, 0] },
+    Torso: { pos: posCombined, rotDeg: eulerXYZDegFromQuat(qCombined) },
+  };
+}
+
+export function collectClipFrames(clip: RigClip, mode: "none" | "spline" | "nonNativeRoblox"): number[] {
+  const maxFrame = Math.max(0, clip.durationFrames);
+  const allFramesSet = new Set<number>([0, maxFrame]);
   for (const kfs of Object.values(clip.tracks)) {
     if (!kfs) continue;
-    for (const k of kfs) allFramesSet.add(k.frame);
+    for (const k of kfs) {
+      if (k.frame >= 0 && k.frame <= maxFrame) {
+        allFramesSet.add(k.frame);
+      }
+    }
   }
   for (const m of clip.markers ?? []) {
-    if (m.frame >= 0 && m.frame <= clip.durationFrames) allFramesSet.add(m.frame);
+    if (m.frame >= 0 && m.frame <= maxFrame) allFramesSet.add(m.frame);
   }
   for (const fx of clip.fx ?? []) {
-    if (fx.frame >= 0 && fx.frame <= clip.durationFrames) allFramesSet.add(fx.frame);
+    if (fx.frame >= 0 && fx.frame <= maxFrame) allFramesSet.add(fx.frame);
   }
   if (mode === "none") {
     return [...allFramesSet].sort((a, b) => a - b);
   }
 
-  const nativeRobloxStyles = new Set<EasingStyle>(["Linear", "Constant", "Elastic", "Cubic", "Bounce"]);
+  const sortedByJoint = new Map<JointName, Keyframe[]>();
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[joint];
+    if (kfs && kfs.length >= 2) {
+      sortedByJoint.set(joint, [...kfs].sort((a, b) => a.frame - b.frame));
+    }
+  }
+  const hrpActive = hasNonZeroHrp(clip);
+
   const base = [...allFramesSet].sort((a, b) => a - b);
   for (let i = 0; i < base.length - 1; i++) {
     const fA = base[i];
     const fB = base[i + 1];
     if (fB - fA <= 1) continue;
     let fineStep = false;
-    const needsBake = R6_HIERARCHY_ORDER.some((joint) => {
-      const kfs = clip.tracks[joint];
-      if (!kfs || kfs.length < 2) return false;
-      const sorted = [...kfs].sort((a, b) => a.frame - b.frame);
-      const next = sorted.find((k) => k.frame >= fB);
-      if (!next || next.easing === "Constant") return false;
-      const prev = [...sorted].reverse().find((k) => k.frame <= fA);
-      const isSpline =
-        next.easing === "Spline" ||
-        next.easing === "Bezier" ||
-        Boolean(next.pathMode && next.pathMode !== "auto");
-      const isNonNative = !nativeRobloxStyles.has(next.easing);
-      const isSplitByOtherTrack = Boolean(prev) && (prev!.frame < fA || next.frame > fB) && next.easing !== "Linear";
+    let needsBake = R6_HIERARCHY_ORDER.some((joint) => {
+      const sorted = sortedByJoint.get(joint);
+      if (!sorted) return false;
+      const seg = resolveTrackSegmentForSpan(sorted, fA, fB, clip.loop, maxFrame);
+      if (!seg || seg.dest.easing === "Constant") return false;
+      const isCurveOrPath =
+        seg.dest.easing === "Spline" ||
+        seg.dest.easing === "Bezier" ||
+        Boolean(seg.dest.pathMode && seg.dest.pathMode !== "auto");
+      const isNonNative = !ROBLOX_NATIVE_EASINGS.has(seg.dest.easing);
+      const isSplitNonLinear = seg.isSplit && seg.dest.easing !== "Linear";
       const match =
         mode === "spline"
-          ? isSpline || isSplitByOtherTrack
-          : isSpline || isNonNative || isSplitByOtherTrack;
-      if (match && (isSpline || isSplitByOtherTrack)) fineStep = true;
+          ? isCurveOrPath || isSplitNonLinear
+          : isCurveOrPath || isNonNative || isSplitNonLinear;
+      if (match) fineStep = true;
       return match;
     });
+    if (!needsBake && hrpActive) {
+      const hrpSorted = sortedByJoint.get("HumanoidRootPart");
+      const torsoSorted = sortedByJoint.get("Torso");
+      const hrpSeg = hrpSorted ? resolveTrackSegmentForSpan(hrpSorted, fA, fB, clip.loop, maxFrame) : null;
+      const torsoSeg = torsoSorted ? resolveTrackSegmentForSpan(torsoSorted, fA, fB, clip.loop, maxFrame) : null;
+      if ((hrpSeg && hrpSeg.dest.easing !== "Constant") || (torsoSeg && torsoSeg.dest.easing !== "Constant")) {
+        needsBake = true;
+        fineStep = true;
+      }
+    }
     if (needsBake) {
-      const step = fineStep && fB - fA <= 48 ? 1 : 2;
-      for (let f = fA + 1; f < fB; f += step) {
+      const step = fineStep && fB - fA <= 120 ? 1 : 2;
+      for (let f = Math.floor(fA) + 1; f < fB; f += step) {
         allFramesSet.add(f);
       }
     }
@@ -307,17 +446,30 @@ function collectClipFrames(clip: RigClip, mode: "none" | "spline" | "nonNativeRo
   return [...allFramesSet].sort((a, b) => a - b);
 }
 
-/** Looks up the easing applied on segment leaving `frame` -> next keyframe (Moon Animator stores easing on dest keyframe B). */
-function getOutgoingEasing(
-  kfs: Keyframe[] | undefined,
-  frame: number
-): { easing: EasingStyle; direction: EasingDirection } {
-  if (!kfs || kfs.length === 0) return { easing: "Linear", direction: "Out" };
-  const sorted = [...kfs].sort((a, b) => a.frame - b.frame);
-  const next = sorted.find((k) => k.frame > frame);
-  if (next) return { easing: next.easing, direction: next.direction };
-  const exact = sorted.find((k) => k.frame === frame);
-  return { easing: exact?.easing ?? "Linear", direction: exact?.direction ?? "Out" };
+/** Resolves native Roblox PoseEasingStyle/Direction for outgoing span [frame, nextFrame]. */
+function resolveRobloxOutgoingCurve(
+  sorted: Keyframe[],
+  frame: number,
+  nextFrame: number,
+  loop: boolean,
+  durationFrames: number,
+  forceLinear = false
+): { style: EasingStyle; dir: EasingDirection } {
+  if (nextFrame <= frame) return { style: "Linear", dir: "Out" };
+  const seg = resolveTrackSegmentForSpan(sorted, frame, nextFrame, loop, durationFrames);
+  if (!seg) return { style: "Linear", dir: "Out" };
+  if (seg.dest.easing === "Constant") {
+    return { style: "Constant", dir: seg.dest.direction };
+  }
+  if (
+    forceLinear ||
+    seg.isSplit ||
+    !ROBLOX_NATIVE_EASINGS.has(seg.dest.easing) ||
+    Boolean(seg.dest.pathMode && seg.dest.pathMode !== "auto")
+  ) {
+    return { style: "Linear", dir: "Out" };
+  }
+  return { style: seg.dest.easing, dir: seg.dest.direction };
 }
 
 /** Compiles clip into a self-contained `--!strict` Luau module with ready-to-call `Sample` and `ApplyToR6` helpers. */
@@ -378,38 +530,81 @@ export function exportClipToLuau(clip: RigClip): string {
     lines.push("\tFX = {},");
   }
 
+  const maxFrame = Math.max(0, clip.durationFrames);
+  const hrpActive = hasNonZeroHrp(clip);
+  const sortedByJoint = new Map<JointName, Keyframe[]>();
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[joint];
+    if (kfs && kfs.length > 0) {
+      sortedByJoint.set(joint, [...kfs].sort((a, b) => a.frame - b.frame));
+    }
+  }
+
   lines.push("\tKeyframes = {");
   for (let i = 0; i < frames.length; i++) {
     const frame = frames[i];
     const prevFrame = i > 0 ? frames[i - 1] : 0;
-    const pose = evaluateClipPose(clip, frame);
+    const rawPose = evaluateClipPose(clip, frame);
+    const pose = hrpActive ? composeRootIntoTorsoPose(rawPose) : rawPose;
     lines.push("\t\t{");
     lines.push(`\t\t\tFrame = ${frame},`);
     lines.push(`\t\t\tTime = ${Math.round((frame / clip.fps) * 10000) / 10000},`);
     lines.push("\t\t\tJoints = {");
     for (const joint of R6_HIERARCHY_ORDER) {
-      const kfs = clip.tracks[joint];
-      const sorted = kfs ? [...kfs].sort((a, b) => a.frame - b.frame) : [];
+      const sorted = sortedByJoint.get(joint) ?? [];
       const exactKf = sorted.find((k) => k.frame === frame);
-      const nextOrExact = sorted.find((k) => k.frame >= frame);
-      const prevKfOnTrack = [...sorted].reverse().find((k) => k.frame <= prevFrame);
-      const spanIsExact =
-        Boolean(exactKf) &&
-        Boolean(prevKfOnTrack) &&
-        prevKfOnTrack!.frame === prevFrame;
       const val = pose[joint];
-      const isConstantDest = exactKf?.easing === "Constant";
       let easing: EasingStyle = "Linear";
       let dir: EasingDirection = "Out";
-      if (isConstantDest) {
-        easing = "Constant";
-        dir = exactKf.direction;
-      } else if (spanIsExact && exactKf && exactKf.easing !== "Spline") {
-        easing = exactKf.easing;
-        dir = exactKf.direction;
-      } else if (nextOrExact && nextOrExact.easing !== "Spline") {
+      if (hrpActive && joint === "HumanoidRootPart") {
         easing = "Linear";
-        dir = nextOrExact.direction;
+        dir = "Out";
+      } else if (i === 0) {
+        if (exactKf && LUAU_NATIVE_EASINGS.has(exactKf.easing) && !(hrpActive && joint === "Torso")) {
+          easing = exactKf.easing;
+          dir = exactKf.direction;
+        }
+      } else if (hrpActive && joint === "Torso") {
+        const torsoSeg = resolveTrackSegmentForSpan(sorted, prevFrame, frame, clip.loop, maxFrame);
+        const hrpSeg = resolveTrackSegmentForSpan(
+          sortedByJoint.get("HumanoidRootPart") ?? [],
+          prevFrame,
+          frame,
+          clip.loop,
+          maxFrame
+        );
+        const hrpConstant =
+          hrpSeg?.dest.easing === "Constant" &&
+          (frame === hrpSeg.dest.frame || (hrpSeg.isLoopWrap && clip.loop && frame === maxFrame && hrpSeg.dest.frame === 0));
+        const torsoConstant =
+          torsoSeg?.dest.easing === "Constant" &&
+          (frame === torsoSeg.dest.frame ||
+            (torsoSeg.isLoopWrap && clip.loop && frame === maxFrame && torsoSeg.dest.frame === 0));
+        const hrpMoving = Boolean(hrpSeg && hrpSeg.dest.easing !== "Constant");
+        const torsoMoving = Boolean(torsoSeg && torsoSeg.dest.easing !== "Constant");
+        if ((hrpConstant && !torsoMoving) || (torsoConstant && !hrpMoving)) {
+          easing = "Constant";
+          dir = hrpConstant ? hrpSeg!.dest.direction : torsoSeg!.dest.direction;
+        }
+      } else {
+        const seg = resolveTrackSegmentForSpan(sorted, prevFrame, frame, clip.loop, maxFrame);
+        if (seg) {
+          if (seg.dest.easing === "Constant") {
+            const isSnapFrame =
+              frame === seg.dest.frame || (seg.isLoopWrap && clip.loop && frame === maxFrame && seg.dest.frame === 0);
+            if (isSnapFrame) {
+              easing = "Constant";
+              dir = seg.dest.direction;
+            }
+          } else if (
+            !seg.isSplit &&
+            LUAU_NATIVE_EASINGS.has(seg.dest.easing) &&
+            !(seg.dest.pathMode && seg.dest.pathMode !== "auto")
+          ) {
+            easing = seg.dest.easing;
+            dir = seg.dest.direction;
+          }
+        }
       }
       const px = Math.round(val.pos[0] * 10000) / 10000;
       const py = Math.round(val.pos[1] * 10000) / 10000;
@@ -471,13 +666,22 @@ export function exportClipToLuau(clip: RigClip): string {
   lines.push("");
   lines.push(`function ${safeIdent}.Sample(timeSec: number): { [string]: CFrame }`);
   lines.push(`\tlocal kfs = ${safeIdent}.Keyframes`);
+  lines.push("\tif #kfs == 0 then");
+  lines.push("\t\treturn {}");
+  lines.push("\tend");
   lines.push(`\tlocal dur = math.max(0.0001, ${safeIdent}.DurationSec)`);
   lines.push(`\tlocal t = if ${safeIdent}.Loop then (timeSec % dur) else math.clamp(timeSec, 0, dur)`);
-  lines.push("\tlocal idxA, idxB = 1, #kfs");
-  lines.push("\tfor i = 1, #kfs - 1 do");
-  lines.push("\t\tif t >= kfs[i].Time and t <= kfs[i + 1].Time then");
-  lines.push("\t\t\tidxA, idxB = i, i + 1");
-  lines.push("\t\t\tbreak");
+  lines.push("\tlocal idxA, idxB = 1, 1");
+  lines.push("\tif t <= kfs[1].Time then");
+  lines.push("\t\tidxA, idxB = 1, 1");
+  lines.push("\telseif t >= kfs[#kfs].Time then");
+  lines.push("\t\tidxA, idxB = #kfs, #kfs");
+  lines.push("\telse");
+  lines.push("\t\tfor i = 1, #kfs - 1 do");
+  lines.push("\t\t\tif t >= kfs[i].Time and t <= kfs[i + 1].Time then");
+  lines.push("\t\t\t\tidxA, idxB = i, i + 1");
+  lines.push("\t\t\t\tbreak");
+  lines.push("\t\t\tend");
   lines.push("\t\tend");
   lines.push("\tend");
   lines.push("\tlocal rowA, rowB = kfs[idxA], kfs[idxB]");
@@ -534,31 +738,74 @@ return ${safeIdent}`);
   return lines.join("\n") + "\n";
 }
 
-/** Builds uncompressed JSON payload matching Blender R6 (1).rbxanim native schema. */
+/** Resolves outgoing Roblox curve for Torso when HumanoidRootPart transform is folded into RootJoint. */
+function resolveComposedTorsoCurve(
+  sortedByJoint: Map<JointName, Keyframe[]>,
+  frame: number,
+  nextFrame: number,
+  loop: boolean,
+  maxFrame: number
+): { style: EasingStyle; dir: EasingDirection } {
+  if (nextFrame <= frame) return { style: "Linear", dir: "Out" };
+  const hrpSeg = resolveTrackSegmentForSpan(
+    sortedByJoint.get("HumanoidRootPart") ?? [],
+    frame,
+    nextFrame,
+    loop,
+    maxFrame
+  );
+  const torsoSeg = resolveTrackSegmentForSpan(
+    sortedByJoint.get("Torso") ?? [],
+    frame,
+    nextFrame,
+    loop,
+    maxFrame
+  );
+  const hrpConstant = hrpSeg?.dest.easing === "Constant";
+  const torsoConstant = torsoSeg?.dest.easing === "Constant";
+  const hrpMoving = Boolean(hrpSeg && hrpSeg.dest.easing !== "Constant");
+  const torsoMoving = Boolean(torsoSeg && torsoSeg.dest.easing !== "Constant");
+  if ((hrpConstant && !torsoMoving) || (torsoConstant && !hrpMoving)) {
+    return {
+      style: "Constant",
+      dir: hrpConstant ? hrpSeg!.dest.direction : torsoSeg!.dest.direction,
+    };
+  }
+  return { style: "Linear", dir: "Out" };
+}
+
+/** Builds uncompressed JSON payload matching Roblox PoseEasingStyle schema with baked non-native curves. */
 export function buildRbxanimJson(clip: RigClip): {
   t: number;
   kfs: Array<{ t: number; kf: Record<string, [number[], string, string]> }>;
 } {
-  const frames = collectClipFrames(clip, "spline");
+  const frames = collectClipFrames(clip, "nonNativeRoblox");
+  const maxFrame = Math.max(0, clip.durationFrames);
+  const hrpActive = hasNonZeroHrp(clip);
+  const sortedByJoint = new Map<JointName, Keyframe[]>();
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[joint];
+    if (kfs && kfs.length > 0) {
+      sortedByJoint.set(joint, [...kfs].sort((a, b) => a.frame - b.frame));
+    }
+  }
 
   const kfs = frames.map((frame, i) => {
-    const pose = evaluateClipPose(clip, frame);
+    const rawPose = evaluateClipPose(clip, frame);
+    const pose = hrpActive ? composeRootIntoTorsoPose(rawPose) : rawPose;
     const nextFrame = i + 1 < frames.length ? frames[i + 1] : frame;
     const kfMap: Record<string, [number[], string, string]> = {};
     for (const joint of R6_HIERARCHY_ORDER) {
       const val = pose[joint];
-      const sorted = clip.tracks[joint] ? [...clip.tracks[joint]!].sort((a, b) => a.frame - b.frame) : [];
-      const exactHere = sorted.find((k) => k.frame === frame);
-      const nextKf = sorted.find((k) => k.frame > frame);
-      const isExactSpan = Boolean(exactHere) && (!nextKf || nextKf.frame === nextFrame);
-      const outCurve = getOutgoingEasing(sorted, frame);
-      const easing =
-        outCurve.easing === "Constant"
-          ? "Constant"
-          : outCurve.easing === "Spline" || outCurve.easing === "Bezier" || !isExactSpan || nextFrame - frame <= 2
-            ? "Linear"
-            : outCurve.easing;
-      const dir = outCurve.direction;
+      const sorted = sortedByJoint.get(joint) ?? [];
+      const outCurve =
+        hrpActive && joint === "HumanoidRootPart"
+          ? { style: "Linear" as EasingStyle, dir: "Out" as EasingDirection }
+          : hrpActive && joint === "Torso"
+            ? resolveComposedTorsoCurve(sortedByJoint, frame, nextFrame, clip.loop, maxFrame)
+            : resolveRobloxOutgoingCurve(sorted, frame, nextFrame, clip.loop, maxFrame);
+      const easing = outCurve.style;
+      const dir = outCurve.dir;
       if (joint === "HumanoidRootPart") {
         const cf = toRobloxCFrameArray(val.pos, quatFromEulerXYZDeg(val.rotDeg));
         kfMap[joint] = [cf, easing, dir];
@@ -607,7 +854,15 @@ function mapRobloxEasingDirId(dir: EasingDirection): number {
 /** Compiles clip into a Roblox XML KeyframeSequence (.rbxmx) with faithful baked non-native curves and KeyframeMarkers. */
 export function exportClipToRbxmx(clip: RigClip): string {
   const frames = collectClipFrames(clip, "nonNativeRoblox");
-  const nativeRobloxStyles = new Set<EasingStyle>(["Linear", "Constant", "Elastic", "Cubic", "Bounce"]);
+  const maxFrame = Math.max(0, clip.durationFrames);
+  const hrpActive = hasNonZeroHrp(clip);
+  const sortedByJoint = new Map<JointName, Keyframe[]>();
+  for (const joint of R6_HIERARCHY_ORDER) {
+    const kfs = clip.tracks[joint];
+    if (kfs && kfs.length > 0) {
+      sortedByJoint.set(joint, [...kfs].sort((a, b) => a.frame - b.frame));
+    }
+  }
 
   const out: string[] = [
     '<roblox xmlns:xmime="http://www.roblox.com/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">',
@@ -625,7 +880,8 @@ export function exportClipToRbxmx(clip: RigClip): string {
   for (let i = 0; i < frames.length; i++) {
     const frame = frames[i];
     const nextFrame = i + 1 < frames.length ? frames[i + 1] : frame;
-    const pose = evaluateClipPose(clip, frame);
+    const rawPose = evaluateClipPose(clip, frame);
+    const pose = hrpActive ? composeRootIntoTorsoPose(rawPose) : rawPose;
     const timeSec = Math.round((frame / clip.fps) * 100000) / 100000;
     const hrp = pose.HumanoidRootPart;
     const hrpCf = toRobloxCFrameArray(hrp.pos, quatFromEulerXYZDeg(hrp.rotDeg));
@@ -661,19 +917,14 @@ export function exportClipToRbxmx(clip: RigClip): string {
     }
 
     const resolveSegmentCurve = (partName: JointName): { style: EasingStyle; dir: EasingDirection } => {
-      const kfs = clip.tracks[partName];
-      const sorted = kfs ? [...kfs].sort((a, b) => a.frame - b.frame) : [];
-      const outgoing = getOutgoingEasing(sorted, frame);
-      if (outgoing.easing === "Constant") {
-        return { style: "Constant", dir: outgoing.direction };
-      }
-      const exactHere = sorted.find((k) => k.frame === frame);
-      const nextKf = sorted.find((k) => k.frame > frame);
-      const isExactSpan = Boolean(exactHere) && (!nextKf || nextKf.frame === nextFrame);
-      if (nextFrame > frame && (!isExactSpan || !nativeRobloxStyles.has(outgoing.easing))) {
+      if (hrpActive && partName === "HumanoidRootPart") {
         return { style: "Linear", dir: "Out" };
       }
-      return { style: outgoing.easing, dir: outgoing.direction };
+      if (hrpActive && partName === "Torso") {
+        return resolveComposedTorsoCurve(sortedByJoint, frame, nextFrame, clip.loop, maxFrame);
+      }
+      const sorted = sortedByJoint.get(partName) ?? [];
+      return resolveRobloxOutgoingCurve(sorted, frame, nextFrame, clip.loop, maxFrame);
     };
 
     const emitPoseTag = (
@@ -753,35 +1004,69 @@ export function exportClipToRbxmx(clip: RigClip): string {
   return out.join("\n") + "\n";
 }
 
-/** Upserts a pose at `frame` across specified tracks (or all 7 joints). */
+/** Upserts a pose at `frame` across specified tracks (or all 7 joints) while preserving existing keyframe metadata. */
 export function upsertClipPose(
   clip: RigClip,
   frame: number,
   pose: Record<JointName, { pos: Vec3; rotDeg: Vec3 }>,
-  easing: EasingStyle = "Sine",
-  direction: EasingDirection = "Out",
+  easing?: EasingStyle,
+  direction?: EasingDirection,
   joints: JointName[] = R6_HIERARCHY_ORDER
 ): RigClip {
   const nextTracks: Partial<Record<JointName, Keyframe[]>> = { ...clip.tracks };
+  const nextDuration = Math.max(clip.durationFrames, frame);
   for (const joint of joints) {
     const val = pose[joint];
-    const list = [...(nextTracks[joint] ?? [])];
+    const origList = nextTracks[joint] ?? [];
+    const list = [...origList];
     const idx = list.findIndex((k) => k.frame === frame);
+    const existing = idx >= 0 ? list[idx] : undefined;
+    const nextEasing = easing ?? existing?.easing ?? "Sine";
+    let rotTangents: ChannelTangents | undefined;
+    let posTangents: ChannelTangents | undefined;
+    if (easing === undefined) {
+      rotTangents = cloneChannelTangents(existing?.rotTangents);
+      posTangents = cloneChannelTangents(existing?.posTangents);
+    } else if (nextEasing === "Bezier") {
+      if (existing && existing.easing !== "Bezier") {
+        rotTangents = sanitizeAlignedMissingSide(existing.rotTangents, "in");
+        posTangents = sanitizeAlignedMissingSide(existing.posTangents, "in");
+      } else {
+        rotTangents = cloneChannelTangents(existing?.rotTangents);
+        posTangents = cloneChannelTangents(existing?.posTangents);
+      }
+    } else {
+      const retention = resolveKeyframeTangentRetention(list, frame, nextEasing, clip.loop, nextDuration);
+      rotTangents = retainChannelTangentsForKeyframe(existing?.rotTangents, retention);
+      posTangents = retainChannelTangentsForKeyframe(existing?.posTangents, retention);
+    }
     const entry: Keyframe = {
       frame,
       pos: val.pos[0] !== 0 || val.pos[1] !== 0 || val.pos[2] !== 0 ? [...val.pos] : undefined,
       rotDeg: [...val.rotDeg],
-      easing,
-      direction,
+      easing: nextEasing,
+      direction: direction ?? existing?.direction ?? "Out",
+      ...(existing?.pathMode ? { pathMode: existing.pathMode } : {}),
+      ...(existing?.arcDirection ? { arcDirection: existing.arcDirection } : {}),
+      ...(typeof existing?.arcAmount === "number" ? { arcAmount: existing.arcAmount } : {}),
+      ...(rotTangents ? { rotTangents } : {}),
+      ...(posTangents ? { posTangents } : {}),
     };
     if (idx >= 0) list[idx] = entry;
     else list.push(entry);
     list.sort((a, b) => a.frame - b.frame);
-    nextTracks[joint] = list;
+    nextTracks[joint] = pruneLostBezierSegmentTangents(
+      origList,
+      list,
+      clip.loop,
+      clip.durationFrames,
+      clip.loop,
+      nextDuration
+    );
   }
   return {
     ...clip,
-    durationFrames: Math.max(clip.durationFrames, frame),
+    durationFrames: nextDuration,
     tracks: nextTracks,
     updatedAt: new Date().toISOString(),
   };

@@ -3,6 +3,14 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { buildRbxanimJson, exportClipToLuau, exportClipToRbxmx, upsertClipPose } from "../shared/exporters.js";
 import {
+  cloneChannelTangents,
+  cloneKeyframe,
+  pruneLostBezierSegmentTangents,
+  resolveKeyframeTangentRetention,
+  retainChannelTangentsForKeyframe,
+  sanitizeAlignedMissingSide,
+} from "../shared/keyframeOps.js";
+import {
   applyIkPoseRequest,
   evaluateClipPose,
   evaluateFK,
@@ -252,11 +260,77 @@ function makeKeyframe(
   };
 }
 
-function upsertTrackKey(list: Keyframe[] | undefined, kf: Keyframe): Keyframe[] {
+interface TangentRetentionContext {
+  track: Keyframe[];
+  loop: boolean;
+  durationFrames: number;
+}
+
+function preserveKeyframeMetadata(
+  existing: Keyframe | undefined,
+  incoming: Keyframe,
+  context?: TangentRetentionContext
+): Keyframe {
+  const pathMode = incoming.pathMode ?? existing?.pathMode;
+  const arcDirection = incoming.arcDirection ?? existing?.arcDirection;
+  const arcAmount = typeof incoming.arcAmount === "number" ? incoming.arcAmount : existing?.arcAmount;
+
+  const resolveTangents = (
+    incomingTan: Keyframe["rotTangents"],
+    existingTan: Keyframe["rotTangents"]
+  ) => {
+    if (incomingTan) return cloneChannelTangents(incomingTan);
+    if (!existingTan) return undefined;
+    if (incoming.easing === "Bezier") {
+      if (existing && existing.easing !== "Bezier") {
+        return sanitizeAlignedMissingSide(existingTan, "in");
+      }
+      return cloneChannelTangents(existingTan);
+    }
+    if (incoming.easing === existing?.easing) {
+      return cloneChannelTangents(existingTan);
+    }
+    if (context) {
+      const retention = resolveKeyframeTangentRetention(
+        context.track,
+        incoming.frame,
+        incoming.easing,
+        context.loop,
+        context.durationFrames
+      );
+      return retainChannelTangentsForKeyframe(existingTan, retention);
+    }
+    return cloneChannelTangents(existingTan);
+  };
+
+  const rotTangents = resolveTangents(incoming.rotTangents, existing?.rotTangents);
+  const posTangents = resolveTangents(incoming.posTangents, existing?.posTangents);
+  const { rotTangents: _inRot, posTangents: _inPos, ...incomingBase } = incoming;
+  return {
+    ...incomingBase,
+    ...(pathMode ? { pathMode } : {}),
+    ...(arcDirection ? { arcDirection } : {}),
+    ...(typeof arcAmount === "number" ? { arcAmount } : {}),
+    ...(rotTangents ? { rotTangents } : {}),
+    ...(posTangents ? { posTangents } : {}),
+  };
+}
+
+function upsertTrackKey(
+  list: Keyframe[] | undefined,
+  kf: Keyframe,
+  loop = false,
+  durationFrames = 0
+): Keyframe[] {
   const next = [...(list ?? [])];
   const idx = next.findIndex((k) => k.frame === kf.frame);
-  if (idx >= 0) next[idx] = kf;
-  else next.push(kf);
+  const context: TangentRetentionContext = {
+    track: next,
+    loop,
+    durationFrames: Math.max(durationFrames, kf.frame),
+  };
+  if (idx >= 0) next[idx] = preserveKeyframeMetadata(next[idx], kf, context);
+  else next.push(preserveKeyframeMetadata(undefined, kf, context));
   next.sort((a, b) => a.frame - b.frame);
   return next;
 }
@@ -307,8 +381,8 @@ function applyPoseToFramesWithMargin(
   srcPose: PoseValues,
   toFrames: number[],
   targetJoints: JointName[],
-  easing: EasingStyle,
-  direction: EasingDirection,
+  easing?: EasingStyle,
+  direction?: EasingDirection,
   clearMarginFrames = 0
 ): RigClip {
   const margin = Math.max(0, Math.round(clearMarginFrames));
@@ -402,7 +476,13 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
   const nextTracks: Partial<Record<JointName, Keyframe[]>> = {};
   for (const j of R6_HIERARCHY_ORDER) {
     if (existing.tracks[j]) {
-      nextTracks[j] = existing.tracks[j]!.map((k) => ({ ...k, rotDeg: [...k.rotDeg], pos: k.pos ? [...k.pos] : undefined }));
+      nextTracks[j] = existing.tracks[j]!.map((k) =>
+        preserveKeyframeMetadata(undefined, {
+          ...k,
+          rotDeg: [...k.rotDeg],
+          pos: k.pos ? [...k.pos] : undefined,
+        })
+      );
     }
   }
 
@@ -462,8 +542,8 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       srcPose,
       op.toFrames,
       targetJoints,
-      op.easing ?? "Sine",
-      op.direction ?? "Out",
+      op.easing,
+      op.direction,
       op.clearMarginFrames ?? 0
     );
     Object.assign(nextTracks, working.tracks);
@@ -560,8 +640,8 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
         srcPose,
         op.toFrames,
         targetJoints,
-        op.easing ?? "Sine",
-        op.direction ?? "Out",
+        op.easing,
+        op.direction,
         op.clearMarginFrames ?? 0
       );
       Object.assign(nextTracks, working.tracks);
@@ -595,15 +675,18 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       const hasDrift = Math.abs(drift) > 1e-4;
 
       for (const j of jointsToFreeze) {
-        const existingAtF = nextTracks[j]?.find((k) => k.frame === atFrame);
+        const origTrack = nextTracks[j] ?? [];
+        const existingAtF = origTrack.find((k) => k.frame === atFrame);
         nextTracks[j] = upsertTrackKey(
-          nextTracks[j],
+          origTrack,
           makeKeyframe(
             atFrame,
             basePose[j],
             existingAtF?.easing ?? "Quart",
             existingAtF?.direction ?? "Out"
-          )
+          ),
+          existing.loop,
+          nextDuration
         );
 
         if (hold >= 2 && jolt > 0 && (j === "Head" || j === "Torso")) {
@@ -617,7 +700,9 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
           };
           nextTracks[j] = upsertTrackKey(
             nextTracks[j],
-            makeKeyframe(midFrame, midVal, hasDrift ? "Linear" : "Constant", "Out")
+            makeKeyframe(midFrame, midVal, hasDrift ? "Linear" : "Constant", "Out"),
+            existing.loop,
+            nextDuration
           );
         }
 
@@ -631,7 +716,17 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
         };
         nextTracks[j] = upsertTrackKey(
           nextTracks[j],
-          makeKeyframe(endHold, exitVal, hasDrift ? "Linear" : "Constant", "Out")
+          makeKeyframe(endHold, exitVal, hasDrift ? "Linear" : "Constant", "Out"),
+          existing.loop,
+          nextDuration
+        );
+        nextTracks[j] = pruneLostBezierSegmentTangents(
+          origTrack,
+          nextTracks[j]!,
+          existing.loop,
+          nextDuration,
+          existing.loop,
+          nextDuration
         );
       }
 
@@ -710,23 +805,38 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       }
 
       for (const j of jointsToWrite) {
-        const existingAtF = nextTracks[j]?.find((k) => k.frame === atFrame);
+        const origTrack = nextTracks[j] ?? [];
+        const existingAtF = origTrack.find((k) => k.frame === atFrame);
         nextTracks[j] = upsertTrackKey(
-          nextTracks[j],
+          origTrack,
           makeKeyframe(
             atFrame,
             targetPose[j],
             existingAtF?.easing ?? "Quart",
             existingAtF?.direction ?? "Out"
-          )
+          ),
+          existing.loop,
+          nextDuration
         );
         nextTracks[j] = upsertTrackKey(
           nextTracks[j],
-          makeKeyframe(peakFrame, peakPose[j], "Quart", "Out")
+          makeKeyframe(peakFrame, peakPose[j], "Quart", "Out"),
+          existing.loop,
+          nextDuration
         );
         nextTracks[j] = upsertTrackKey(
           nextTracks[j],
-          makeKeyframe(settleFrame, targetPose[j], "Sine", "Out")
+          makeKeyframe(settleFrame, targetPose[j], "Sine", "Out"),
+          existing.loop,
+          nextDuration
+        );
+        nextTracks[j] = pruneLostBezierSegmentTangents(
+          origTrack,
+          nextTracks[j]!,
+          existing.loop,
+          nextDuration,
+          existing.loop,
+          nextDuration
         );
       }
     } else if (op.action === "moving_hold") {
@@ -748,16 +858,21 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       const sampledPoses = sampleFrames.map((f) => ({ f, pose: evaluateClipPose(existing, f) }));
 
       for (const j of holdJoints) {
-        const startKf = nextTracks[j]?.find((k) => k.frame === sF);
-        const endKf = nextTracks[j]?.find((k) => k.frame === eF);
-        let list = (nextTracks[j] ?? []).filter((k) => k.frame <= sF || k.frame >= eF);
+        const origTrack = nextTracks[j] ?? [];
+        const startKf = origTrack.find((k) => k.frame === sF);
+        const endKf = origTrack.find((k) => k.frame === eF);
+        let list = origTrack.filter((k) => k.frame <= sF || k.frame >= eF);
         list = upsertTrackKey(
           list,
-          makeKeyframe(sF, startPose[j], startKf?.easing ?? "Sine", startKf?.direction ?? "InOut")
+          makeKeyframe(sF, startPose[j], startKf?.easing ?? "Sine", startKf?.direction ?? "InOut"),
+          existing.loop,
+          nextDuration
         );
         list = upsertTrackKey(
           list,
-          makeKeyframe(eF, endPose[j], endKf?.easing ?? "Sine", endKf?.direction ?? "InOut")
+          makeKeyframe(eF, endPose[j], endKf?.easing ?? "Sine", endKf?.direction ?? "InOut"),
+          existing.loop,
+          nextDuration
         );
 
         sampledPoses.forEach(({ f, pose }, idx) => {
@@ -805,10 +920,19 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
           }
           list = upsertTrackKey(
             list,
-            makeKeyframe(f, cur, "Sine", "InOut")
+            makeKeyframe(f, cur, "Sine", "InOut"),
+            existing.loop,
+            nextDuration
           );
         });
-        nextTracks[j] = list;
+        nextTracks[j] = pruneLostBezierSegmentTangents(
+          origTrack,
+          list,
+          existing.loop,
+          existing.durationFrames,
+          existing.loop,
+          nextDuration
+        );
       }
     } else if (op.action === "stepped_bake") {
       const sF = Math.max(0, Math.round(op.startFrame));
@@ -821,8 +945,9 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       const bakedPoses = stepFrames.map((f) => ({ f, pose: evaluateClipPose(existing, f) }));
 
       for (const j of stepJoints) {
-        const startKf = nextTracks[j]?.find((k) => k.frame === sF);
-        let list = (nextTracks[j] ?? []).filter((k) => k.frame < sF || k.frame > eF);
+        const origTrack = nextTracks[j] ?? [];
+        const startKf = origTrack.find((k) => k.frame === sF);
+        let list = origTrack.filter((k) => k.frame <= sF || k.frame >= eF);
         for (const { f, pose } of bakedPoses) {
           const isStart = f === sF;
           list = upsertTrackKey(
@@ -832,10 +957,20 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
               pose[j],
               isStart ? startKf?.easing ?? "Constant" : "Constant",
               isStart ? startKf?.direction ?? "Out" : "Out"
-            )
+            ),
+            existing.loop,
+            nextDuration
           );
         }
-        nextTracks[j] = list;
+        nextTracks[j] = pruneLostBezierSegmentTangents(
+          origTrack,
+          list,
+          existing.loop,
+          existing.durationFrames,
+          existing.loop,
+          nextDuration,
+          new Set([sF, eF])
+        );
       }
     } else if (op.action === "subdivide_keys") {
       const sF = Math.max(0, Math.round(op.startFrame));
@@ -844,7 +979,8 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       const subJoints = activeClipJoints(existing, op.joints);
 
       for (const j of subJoints) {
-        const list = [...(nextTracks[j] ?? [])].sort((a, b) => a.frame - b.frame);
+        const origTrack = nextTracks[j] ?? [];
+        const list = [...origTrack].sort((a, b) => a.frame - b.frame);
         const inserts: Keyframe[] = [];
         for (let i = 0; i < list.length - 1; i++) {
           const kA = list[i];
@@ -868,8 +1004,17 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
           }
         }
         let updatedList = list;
-        for (const ins of inserts) updatedList = upsertTrackKey(updatedList, ins);
-        nextTracks[j] = updatedList;
+        for (const ins of inserts) {
+          updatedList = upsertTrackKey(updatedList, ins, existing.loop, nextDuration);
+        }
+        nextTracks[j] = pruneLostBezierSegmentTangents(
+          origTrack,
+          updatedList,
+          existing.loop,
+          existing.durationFrames,
+          existing.loop,
+          nextDuration
+        );
       }
     }
   }
@@ -958,15 +1103,35 @@ export function pinClipFeet(name: string, req: PinFeetRequest) {
     const inside = solvedPairs.map(({ f, pinned }) => {
       const origKf = existingList.find((k) => k.frame === f);
       const val = pinned[joint];
-      return {
-        frame: f,
-        pos: val.pos[0] !== 0 || val.pos[1] !== 0 || val.pos[2] !== 0 ? [...val.pos] : undefined,
-        rotDeg: [...val.rotDeg],
-        easing: (f < fEnd && step === 1 ? "Linear" : origKf?.easing ?? "Linear") as EasingStyle,
-        direction: origKf?.direction ?? ("Out" as EasingDirection),
-      } satisfies Keyframe;
+      const isInterior = f > fStart && f < fEnd;
+      const isBakedEnd = f === fEnd && fEnd > fStart && step === 1;
+      const bakedLinear = isInterior && step === 1;
+      return preserveKeyframeMetadata(
+        bakedLinear ? undefined : origKf,
+        {
+          frame: f,
+          pos: val.pos[0] !== 0 || val.pos[1] !== 0 || val.pos[2] !== 0 ? [...val.pos] : undefined,
+          rotDeg: [...val.rotDeg],
+          easing: (bakedLinear || isBakedEnd ? "Linear" : origKf?.easing ?? "Linear") as EasingStyle,
+          direction: origKf?.direction ?? ("Out" as EasingDirection),
+        },
+        {
+          track: existingList,
+          loop: existing.loop,
+          durationFrames: existing.durationFrames,
+        }
+      );
     });
-    nextTracks[joint] = [...outside, ...inside].sort((a, b) => a.frame - b.frame);
+    const merged = [...outside, ...inside].sort((a, b) => a.frame - b.frame);
+    nextTracks[joint] = pruneLostBezierSegmentTangents(
+      existingList,
+      merged,
+      existing.loop,
+      existing.durationFrames,
+      existing.loop,
+      existing.durationFrames,
+      step === 1 && fEnd > fStart ? new Set([fStart, fEnd]) : undefined
+    );
   }
 
   const saved = writeClip({ ...existing, tracks: nextTracks });
@@ -981,8 +1146,8 @@ export function applyPoseToStoredClip(name: string, req: IkPoseRequest) {
     clip,
     req.frame,
     solvedPose,
-    req.easing ?? "Sine",
-    req.direction ?? "Out"
+    req.easing,
+    req.direction
   );
   const saved = writeClip(updated);
   const frameTelemetry = analyzePoseTelemetry(solvedPose, req.frame, saved.fps);
@@ -1016,32 +1181,112 @@ export function batchUpdateStoredClip(name: string, req: BatchClipRequest) {
   });
 
   const mergedTracks: Partial<Record<JointName, Keyframe[]>> = req.replaceTracks ? {} : { ...existing.tracks };
+  const nextLoop = req.loop ?? existing.loop;
+  let finalDuration = req.durationFrames ?? existing.durationFrames;
+  if (!req.replaceTracks) {
+    for (const list of Object.values(existing.tracks)) {
+      if (!list) continue;
+      for (const k of list) {
+        if (k.frame > finalDuration) finalDuration = k.frame;
+      }
+    }
+  }
   if (req.tracks) {
-    for (const [joint, kfs] of Object.entries(req.tracks) as Array<[JointName, Keyframe[] | undefined]>) {
+    for (const kfs of Object.values(req.tracks)) {
       if (!kfs) continue;
-      if (req.replaceTracks) {
-        mergedTracks[joint] = [...kfs].sort((a, b) => a.frame - b.frame);
-      } else {
-        const current = [...(mergedTracks[joint] ?? [])];
-        for (const incoming of kfs) {
-          const idx = current.findIndex((c) => c.frame === incoming.frame);
-          const clean: Keyframe = {
-            frame: Math.max(0, Math.round(incoming.frame)),
-            pos: incoming.pos,
-            rotDeg: incoming.rotDeg,
-            easing: (incoming.easing ?? "Sine") as EasingStyle,
-            direction: (incoming.direction ?? "Out") as EasingDirection,
-          };
-          if (idx >= 0) current[idx] = clean;
-          else current.push(clean);
-        }
-        current.sort((a, b) => a.frame - b.frame);
-        mergedTracks[joint] = current;
+      for (const incoming of kfs) {
+        const targetFrame = Math.max(0, Math.round(incoming.frame));
+        if (targetFrame > finalDuration) finalDuration = targetFrame;
       }
     }
   }
 
-  let maxFrame = req.durationFrames ?? existing.durationFrames;
+  const updatedJoints = new Set<JointName>();
+  if (req.tracks) {
+    for (const [joint, kfs] of Object.entries(req.tracks) as Array<[JointName, Keyframe[] | undefined]>) {
+      if (!kfs) continue;
+      updatedJoints.add(joint);
+      if (req.replaceTracks) {
+        mergedTracks[joint] = kfs
+          .map((k) => cloneKeyframe(k, Math.max(0, Math.round(k.frame))))
+          .sort((a, b) => a.frame - b.frame);
+      } else {
+        const origTrack = mergedTracks[joint] ?? [];
+        const current = origTrack.map((k) => cloneKeyframe(k));
+        const previewByFrame = new Map<number, Keyframe>();
+        for (const k of current) {
+          previewByFrame.set(Math.round(k.frame), { ...k });
+        }
+        for (const incoming of kfs) {
+          const targetFrame = Math.max(0, Math.round(incoming.frame));
+          const existingKf = previewByFrame.get(targetFrame);
+          previewByFrame.set(targetFrame, {
+            frame: targetFrame,
+            rotDeg: [...incoming.rotDeg],
+            easing: (incoming.easing ?? existingKf?.easing ?? "Sine") as EasingStyle,
+            direction: (incoming.direction ?? existingKf?.direction ?? "Out") as EasingDirection,
+          });
+        }
+        const previewTrack = [...previewByFrame.values()].sort((a, b) => a.frame - b.frame);
+        const batchContext: TangentRetentionContext = {
+          track: previewTrack,
+          loop: nextLoop,
+          durationFrames: finalDuration,
+        };
+
+        for (const incoming of kfs) {
+          const targetFrame = Math.max(0, Math.round(incoming.frame));
+          const idx = current.findIndex((c) => Math.round(c.frame) === targetFrame);
+          const existingKf = idx >= 0 ? current[idx] : undefined;
+          const clean: Keyframe = preserveKeyframeMetadata(
+            existingKf,
+            {
+              frame: targetFrame,
+              pos: incoming.pos ? [...incoming.pos] : undefined,
+              rotDeg: [...incoming.rotDeg],
+              easing: (incoming.easing ?? existingKf?.easing ?? "Sine") as EasingStyle,
+              direction: (incoming.direction ?? existingKf?.direction ?? "Out") as EasingDirection,
+              ...(incoming.pathMode ? { pathMode: incoming.pathMode } : {}),
+              ...(incoming.arcDirection ? { arcDirection: incoming.arcDirection } : {}),
+              ...(typeof incoming.arcAmount === "number" ? { arcAmount: incoming.arcAmount } : {}),
+              ...(incoming.rotTangents ? { rotTangents: incoming.rotTangents } : {}),
+              ...(incoming.posTangents ? { posTangents: incoming.posTangents } : {}),
+            },
+            batchContext
+          );
+          if (idx >= 0) current[idx] = clean;
+          else current.push(clean);
+        }
+        current.sort((a, b) => a.frame - b.frame);
+        mergedTracks[joint] = pruneLostBezierSegmentTangents(
+          origTrack,
+          current,
+          existing.loop,
+          existing.durationFrames,
+          nextLoop,
+          finalDuration
+        );
+      }
+    }
+  }
+
+  if (!req.replaceTracks && (nextLoop !== existing.loop || finalDuration !== existing.durationFrames)) {
+    for (const joint of R6_HIERARCHY_ORDER) {
+      if (updatedJoints.has(joint)) continue;
+      const origTrack = existing.tracks[joint];
+      if (!origTrack || origTrack.length === 0) continue;
+      mergedTracks[joint] = pruneLostBezierSegmentTangents(
+        origTrack,
+        origTrack.map((k) => cloneKeyframe(k)),
+        existing.loop,
+        existing.durationFrames,
+        nextLoop,
+        finalDuration
+      );
+    }
+  }
+
+  let maxFrame = finalDuration;
   for (const list of Object.values(mergedTracks)) {
     if (!list) continue;
     for (const k of list) {

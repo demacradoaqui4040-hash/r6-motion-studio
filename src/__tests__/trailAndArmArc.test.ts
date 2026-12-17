@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { evaluateCubicBezierAtX } from "../shared/easing.js";
 import {
   evaluateClipPose,
   evaluateFK,
-  resolveKeyframeTangentHandles,
+  resolveSegmentBezierControls,
   sampleTrackAtFrame,
   unwrapEulerNear,
 } from "../shared/kinematics.js";
@@ -82,7 +83,7 @@ test("continuous unwrapEulerNear prevents +/-180 and gimbal dual jumps during dr
   assert.ok(Math.abs(prevRef[0] - 210) < 0.1, `Expected continuous angle near 210, got ${prevRef[0]}`);
 });
 
-test("inserting keyframe inside Bezier span clamps oversized custom handles to prevent wild overshoot", () => {
+test("inserting keyframe inside Bezier span prevents temporal crossing without altering authored dv", () => {
   const keys: Keyframe[] = [
     {
       frame: 0,
@@ -94,10 +95,23 @@ test("inserting keyframe inside Bezier span clamps oversized custom handles to p
     { frame: 6, rotDeg: [45, 0, 0], easing: "Bezier", direction: "Out" },
     { frame: 24, rotDeg: [90, 0, 0], easing: "Bezier", direction: "Out" },
   ];
-  const h0 = resolveKeyframeTangentHandles(keys, 0, "rot", 0, false, 24);
-  assert.ok(h0.outHandle.dt <= 6 * 0.9 + 1e-6, `Expected outHandle.dt <= 5.4, got ${h0.outHandle.dt}`);
+  const seg = resolveSegmentBezierControls(keys, 0, 1, "rot", 0, false, 24);
+  assert.ok(seg.outHandle.dt + Math.abs(seg.inHandle.dt) <= 6 + 1e-6, "Time handles must not cross (x1 <= x2)");
+  assert.equal(seg.outHandle.dv, 160, "Temporal overlap resolution must preserve authored outHandle.dv");
   const mid = sampleTrackAtFrame(keys, 3, 24, false);
-  assert.ok(mid.rotDeg[0] >= -5 && mid.rotDeg[0] <= 65, `Expected bounded curve at f3, got ${mid.rotDeg[0]}`);
+  const graphMid = evaluateCubicBezierAtX(
+    0,
+    0,
+    0 + seg.outHandle.dt,
+    0 + seg.outHandle.dv,
+    6 + seg.inHandle.dt,
+    45 + seg.inHandle.dv,
+    6,
+    45,
+    3
+  );
+  assert.ok(Number.isFinite(mid.rotDeg[0]));
+  assert.ok(Math.abs(mid.rotDeg[0] - graphMid) < 1e-6, `Expected parity with resolved Bezier controls: ${mid.rotDeg[0]} vs ${graphMid}`);
 });
 
 test("looping clip sample right before durationFrames stays near end pose instead of snapping to f0", () => {

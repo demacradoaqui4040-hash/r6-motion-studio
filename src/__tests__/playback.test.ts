@@ -23,8 +23,9 @@ test("advancePlaybackFrame stops cleanly at durationFrames when loop is false", 
   assert.deepEqual(advancePlaybackFrame(1, -2, 37, false), { frame: 0, reachedEnd: true });
 });
 
-test("advancePlaybackFrame wraps inclusively over 0..durationFrames when loop is true", () => {
-  assert.deepEqual(advancePlaybackFrame(36, 1, 37, true), { frame: 37, reachedEnd: false });
-  assert.deepEqual(advancePlaybackFrame(37, 1, 37, true), { frame: 0, reachedEnd: false });
-  assert.deepEqual(advancePlaybackFrame(0, -1, 37, true), { frame: 37, reachedEnd: false });
+test("advancePlaybackFrame wraps circularly over 0..durationFrames-1 without duplicate seam frame", () => {
+  assert.deepEqual(advancePlaybackFrame(35, 1, 37, true), { frame: 36, reachedEnd: false });
+  assert.deepEqual(advancePlaybackFrame(36, 1, 37, true), { frame: 0, reachedEnd: false });
+  assert.deepEqual(advancePlaybackFrame(37, 1, 37, true), { frame: 1, reachedEnd: false });
+  assert.deepEqual(advancePlaybackFrame(0, -1, 37, true), { frame: 36, reachedEnd: false });
 });

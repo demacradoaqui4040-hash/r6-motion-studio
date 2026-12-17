@@ -6,6 +6,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Film,
   FlipHorizontal2,
   Folder,
   FolderOpen,
@@ -37,7 +38,10 @@ interface TopCommandBarProps {
   store: StudioStore;
   onOpenVersions: () => void;
   onOpenProject: () => void;
+  onOpenRotoscope: () => void;
   versionsOpen: boolean;
+  rotoscopeOpen: boolean;
+  rotoscopeActive: boolean;
 }
 
 const PREF_SKINS: Array<{ id: SkinPreset; label: string }> = [
@@ -50,7 +54,10 @@ export function TopCommandBar({
   store,
   onOpenVersions,
   onOpenProject,
+  onOpenRotoscope,
   versionsOpen,
+  rotoscopeOpen,
+  rotoscopeActive,
 }: TopCommandBarProps) {
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
@@ -818,9 +825,43 @@ export function TopCommandBar({
                 <span>{t.applyPolishBtn}</span>
               </button>
 
-              <div className="pt-2 border-t border-white/[0.08] space-y-1">
+              <div className="pt-2 border-t border-white/[0.08] space-y-2">
                 <div className="text-[10px] font-medium text-[#6E737F]">{t.clipUtilitiesLabel}</div>
                 <div className="grid grid-cols-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      store.applyAutoShouldersInClip();
+                      setPolishOpen(false);
+                    }}
+                    className="pro-snap h-7 px-2.5 rounded-[7px] bg-[#222328] hover:bg-[#2D2F36] text-[11px] text-[#F2F3F5] flex items-center gap-2"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#38D9FF]" />
+                    <span>{t.coupleShouldersClipBtn}</span>
+                  </button>
+                  <div
+                    className="h-7 px-2 rounded-[7px] bg-[#222328] border border-white/[0.06] flex items-center justify-between gap-1.5"
+                    title={t.armLagTitle}
+                  >
+                    <span className="text-[11px] text-[#E2E4EB] truncate">{t.armLagLabel}</span>
+                    <div className="flex items-center gap-1">
+                      {([-1, 1, 2] as const).map((lag) => (
+                        <button
+                          key={lag}
+                          type="button"
+                          onClick={() => store.delayArmsFollow(lag)}
+                          title={t.armLagTitle}
+                          className={`pro-snap h-5 px-1.5 rounded-[5px] border text-[10px] font-mono font-medium transition-colors ${
+                            lag > 0
+                              ? "bg-[#38D9FF]/14 hover:bg-[#38D9FF]/24 border-[#38D9FF]/30 text-[#7AE7FF]"
+                              : "bg-[#1A1C21] hover:bg-[#2D2F36] border-white/10 text-[#C8CDD8]"
+                          }`}
+                        >
+                          {lag > 0 ? `+${lag}f` : `${lag}f`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -844,10 +885,58 @@ export function TopCommandBar({
                     <span>{t.staggerOverlapLabel}</span>
                   </button>
                 </div>
+
+                <div className="pt-1 border-t border-white/[0.06] space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-[#6E737F]">
+                    <span>{t.tempoLabel}</span>
+                    <span className="font-mono-tabular text-[#A0A4AE]">
+                      {store.clip.durationFrames}f · {(store.clip.durationFrames / Math.max(1, store.clip.fps)).toFixed(2)}s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => store.retimeClipDuration(Math.round(store.clip.durationFrames * 1.2))}
+                      className="pro-snap h-6 px-2 rounded-[6px] bg-[#111214] hover:bg-[#222328] text-[10.5px] font-medium text-[#A0A4AE] hover:text-[#F2F3F5]"
+                    >
+                      {t.tempoSlower}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => store.retimeClipDuration(Math.round(store.clip.durationFrames / 1.2))}
+                      className="pro-snap h-6 px-2 rounded-[6px] bg-[#111214] hover:bg-[#222328] text-[10.5px] font-medium text-[#A0A4AE] hover:text-[#F2F3F5]"
+                    >
+                      {t.tempoFaster}
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setProjectMenuOpen(false);
+            setClipMenuOpen(false);
+            setPropsOpen(false);
+            setPolishOpen(false);
+            setPrefsOpen(false);
+            setShortcutsOpen(false);
+            onOpenRotoscope();
+          }}
+          title={store.locale === "es" ? "Rotoscopia 3D y Auto-Detectar Huesos desde Video" : "3D Rotoscope & Auto-Track Bones from Video"}
+          className={`pro-snap h-7 px-2.5 rounded-full border flex items-center gap-1.5 text-[11px] font-medium ${
+            rotoscopeOpen || rotoscopeActive
+              ? "bg-[#222328] border-[#38D9FF]/45 text-[#7AE7FF]"
+              : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.06] text-[#A0A4AE] hover:text-[#F2F3F5]"
+          }`}
+        >
+          <Film className="w-3.5 h-3.5 text-[#38D9FF]" strokeWidth={1.75} />
+          <span className="hidden md:inline">{store.locale === "es" ? "Rotoscopia" : "Rotoscope"}</span>
+          {rotoscopeActive && <span className="w-1.5 h-1.5 rounded-full bg-[#38D9FF]" />}
+        </button>
       </div>
 
       {/* Center: Show sync pill only when actively saving, syncing, or disconnected after active session */}
@@ -971,6 +1060,7 @@ export function TopCommandBar({
                 {
                   title: t.shortcutCatView,
                   items: [
+                    ["B / Shift+B", `${t.bonesOverlayLabel} / ${t.xrayRigLabel}`],
                     ["G", t.onionSkinTitle.replace(/\s*\([^)]*\)/, "")],
                     ["L", t.smartRigLabel],
                     ["1–4 / F", "3/4 · Frente · Lado · Focus"],
@@ -1100,6 +1190,63 @@ export function TopCommandBar({
                     onClick={() => store.setOverlays((o) => ({ ...o, grid: true }))}
                     className={`pro-snap rounded-[6px] text-[10px] font-medium ${
                       store.overlays.grid ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                    }`}
+                  >
+                    ON
+                  </button>
+                </div>
+              </div>
+
+              {/* 3D Rig Bones & X-Ray Switches */}
+              <div className="pt-2 border-t border-white/[0.07] flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[#A0A4AE]">{t.bonesOverlayLabel}</span>
+                <div
+                  role="switch"
+                  aria-checked={store.overlays.bones}
+                  className="bg-[#111214] rounded-[8px] p-[2px] grid grid-cols-2 gap-0.5 w-24 h-6"
+                >
+                  <button
+                    type="button"
+                    onClick={() => store.setOverlays((o) => ({ ...o, bones: false }))}
+                    className={`pro-snap rounded-[6px] text-[10px] font-medium ${
+                      !store.overlays.bones ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                    }`}
+                  >
+                    OFF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => store.setOverlays((o) => ({ ...o, bones: true }))}
+                    className={`pro-snap rounded-[6px] text-[10px] font-medium ${
+                      store.overlays.bones ? "bg-[#2D2F36] text-[#38D9FF]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                    }`}
+                  >
+                    ON
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-white/[0.07] flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[#A0A4AE]">{t.xrayRigLabel}</span>
+                <div
+                  role="switch"
+                  aria-checked={store.overlays.xrayRig}
+                  className="bg-[#111214] rounded-[8px] p-[2px] grid grid-cols-2 gap-0.5 w-24 h-6"
+                >
+                  <button
+                    type="button"
+                    onClick={() => store.setOverlays((o) => ({ ...o, xrayRig: false }))}
+                    className={`pro-snap rounded-[6px] text-[10px] font-medium ${
+                      !store.overlays.xrayRig ? "bg-[#2D2F36] text-[#F2F3F5]" : "text-[#6E737F] hover:text-[#A0A4AE]"
+                    }`}
+                  >
+                    OFF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => store.setOverlays((o) => ({ ...o, xrayRig: true }))}
+                    className={`pro-snap rounded-[6px] text-[10px] font-medium ${
+                      store.overlays.xrayRig ? "bg-[#2D2F36] text-[#38D9FF]" : "text-[#6E737F] hover:text-[#A0A4AE]"
                     }`}
                   >
                     ON

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   createProject,
@@ -19,20 +22,32 @@ import {
 } from "../server/clipStore.js";
 
 test("ensureProjectsInitialized guarantees valid folder-based workspace projects", () => {
-  ensureProjectsInitialized();
-  const projects = listProjects();
-  assert.ok(projects.length >= 1, "Expected at least one workspace project");
-  for (const proj of projects) {
-    assert.ok(proj.id.length > 0);
-    assert.ok(proj.name.length > 0);
-    assert.ok(Array.isArray(proj.folders));
-    assert.ok(proj.clipCount >= 0);
+  const prevDir = process.env.ANIM_STUDIO_PROJECTS_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "anim-studio-proj-init-"));
+  process.env.ANIM_STUDIO_PROJECTS_DIR = tmpDir;
+  try {
+    ensureProjectsInitialized();
+    const projects = listProjects();
+    assert.ok(projects.length >= 1, "Expected at least one workspace project");
+    for (const proj of projects) {
+      assert.ok(proj.id.length > 0);
+      assert.ok(proj.name.length > 0);
+      assert.ok(Array.isArray(proj.folders));
+      assert.ok(proj.clipCount >= 0);
+    }
+    const activeId = getActiveProjectId();
+    assert.ok(projects.some((p) => p.id === activeId), "Active project must exist in workspace");
+  } finally {
+    if (prevDir === undefined) delete process.env.ANIM_STUDIO_PROJECTS_DIR;
+    else process.env.ANIM_STUDIO_PROJECTS_DIR = prevDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  const activeId = getActiveProjectId();
-  assert.ok(projects.some((p) => p.id === activeId), "Active project must exist in workspace");
 });
 
 test("project CRUD, folder lifecycle, moveClipToProject, and export/import bundle work cleanly", () => {
+  const prevDir = process.env.ANIM_STUDIO_PROJECTS_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "anim-studio-proj-crud-"));
+  process.env.ANIM_STUDIO_PROJECTS_DIR = tmpDir;
   const projA = createProject({ name: `__tmp_proj_a_${Date.now()}`, color: "#38D9FF" });
   const projB = createProject({ name: `__tmp_proj_b_${Date.now()}`, color: "#52C168" });
   let importedId: string | null = null;
@@ -106,5 +121,8 @@ test("project CRUD, folder lifecycle, moveClipToProject, and export/import bundl
         // Ignore
       }
     }
+    if (prevDir === undefined) delete process.env.ANIM_STUDIO_PROJECTS_DIR;
+    else process.env.ANIM_STUDIO_PROJECTS_DIR = prevDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

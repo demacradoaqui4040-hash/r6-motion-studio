@@ -1,4 +1,5 @@
 import {
+  Bone,
   Layers,
   Lock,
   Move,
@@ -19,12 +20,14 @@ import {
   evaluateClipPose,
   evaluateFK,
   findAdjacentClipKeyframes,
+  getNeckEyeOrigin,
   unwrapEulerNear,
 } from "../../shared/kinematics.js";
 import { add3, eulerXYZDegFromQuat, quatConjugate, quatMul, quatRotateVec3, sub3 } from "../../shared/math3d.js";
 import { R6_JOINTS } from "../../shared/rigSchema.js";
 import type { EvaluatedPart, JointName, Keyframe, PropConfig, PropPresetId, Quat, Vec3 } from "../../shared/types.js";
 import { formatJointLabel, getStrings } from "../state/i18n.js";
+import type { RotoscopeLandmarkKey, RotoscopeState } from "../state/rotoscopeTypes.js";
 import { isSnapshotRoute } from "../state/sessionStorage.js";
 import type { CameraPreset, StudioStore } from "../state/useStudioStore.js";
 import { ProTooltip } from "./ProTooltip.js";
@@ -43,6 +46,12 @@ import {
   disposeObject3DGroup,
   syncRigMeshesFromFK,
 } from "../viewport/RigStageHelpers.js";
+import {
+  type RigBoneSkeletonVisual,
+  createRigBoneSkeleton,
+  disposeRigBoneSkeleton,
+  syncRigBoneSkeletonFromFK,
+} from "../viewport/RigBoneSkeleton.js";
 
 type StudioClip = Parameters<typeof evaluateClipPose>[0];
 
@@ -89,10 +98,62 @@ function getSpeedColor(normSpeed: number, outColor: THREE.Color): THREE.Color {
   return outColor;
 }
 
-export function ViewportStage({ store }: { store: StudioStore }) {
+const ROTO_PIN_STYLE: Record<RotoscopeLandmarkKey, { color: string; label: string; primary?: boolean }> = {
+  head: { color: "#FFD60A", label: "H", primary: true },
+  neck: { color: "#FFE57F", label: "N" },
+  torso: { color: "#F2F3F5", label: "T", primary: true },
+  leftShoulder: { color: "#7AD7F0", label: "SI" },
+  rightShoulder: { color: "#FF9BA1", label: "SD" },
+  leftHand: { color: "#38D9FF", label: "LI", primary: true },
+  rightHand: { color: "#FF6B74", label: "LD", primary: true },
+  leftHip: { color: "#8DE09D", label: "CI" },
+  rightHip: { color: "#FFC066", label: "CD" },
+  leftFoot: { color: "#52C168", label: "PI", primary: true },
+  rightFoot: { color: "#FF9F0A", label: "PD", primary: true },
+};
+
+const ROTO_BONE_LINKS: Array<[RotoscopeLandmarkKey, RotoscopeLandmarkKey, string]> = [
+  ["torso", "neck", "#F2F3F5"],
+  ["neck", "head", "#FFD60A"],
+  ["neck", "leftShoulder", "#7AD7F0"],
+  ["neck", "rightShoulder", "#FF9BA1"],
+  ["leftShoulder", "leftHand", "#38D9FF"],
+  ["rightShoulder", "rightHand", "#FF6B74"],
+  ["torso", "leftHip", "#8DE09D"],
+  ["torso", "rightHip", "#FFC066"],
+  ["leftHip", "leftFoot", "#52C168"],
+  ["rightHip", "rightFoot", "#FF9F0A"],
+];
+
+export function ViewportStage({
+  store,
+  rotoscope,
+  onUpdatePin,
+}: {
+  store: StudioStore;
+  rotoscope?: RotoscopeState;
+  onUpdatePin?: (videoFrame: number, key: RotoscopeLandmarkKey, pt: [number, number]) => void;
+}) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const stageMainRef = useRef<HTMLElement | null>(null);
+  const rotoSvgRef = useRef<SVGSVGElement | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const [draggingPin, setDraggingPin] = useState<RotoscopeLandmarkKey | null>(null);
   const storeRef = useRef<StudioStore>(store);
   storeRef.current = store;
+
+  useEffect(() => {
+    const el = stageMainRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        setStageSize({ w: rect.width, h: rect.height });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const hoveredJointRef = useRef<JointName | null>(null);
   const [hoveredJoint, setHoveredJoint] = useState<JointName | null>(null);
@@ -111,6 +172,14 @@ export function ViewportStage({ store }: { store: StudioStore }) {
   const [activeLookAtGizmo, setActiveLookAtGizmo] = useState(false);
   const activeLookAtGizmoRef = useRef(false);
   activeLookAtGizmoRef.current = activeLookAtGizmo;
+
+  const directLookAtDragRef = useRef<{
+    plane: THREE.Plane;
+    prevHit: THREE.Vector3;
+    accumWorld: THREE.Vector3;
+    downXY: [number, number];
+    moved: boolean;
+  } | null>(null);
 
   const directTrailDragRef = useRef<{
     joint: JointName;
@@ -177,7 +246,9 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     };
     lookAtVisual?: {
       group: THREE.Group;
+      targetGroup: THREE.Group;
       hitTarget: THREE.Mesh;
+      mat: THREE.MeshBasicMaterial;
       sightLine: THREE.Line;
     };
     pinHandRings?: {
@@ -211,6 +282,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     }>;
     compareGhostGroup?: THREE.Group;
     trailGroup?: THREE.Group;
+    rigBones?: RigBoneSkeletonVisual;
     gridMesh?: THREE.Mesh;
     isDraggingGizmo: boolean;
     rigLoaded: boolean;
@@ -520,33 +592,52 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       mat: shoulderMat,
     };
 
-    // Head Look-At Target Reticle + Sightline
+    // Head Look-At Target Reticle + Outer Torus + Generous Hitbox + Sightline
     const lookAtGroup = new THREE.Group();
     lookAtGroup.visible = false;
-    const lookAtGeo = new THREE.OctahedronGeometry(0.22, 0);
+    const lookAtTargetGroup = new THREE.Group();
+    const lookAtGeo = new THREE.OctahedronGeometry(0.18, 0);
     const lookAtMat = new THREE.MeshBasicMaterial({
       color: 0x38d9ff,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.92,
       depthTest: false,
     });
-    const lookAtHitTarget = new THREE.Mesh(lookAtGeo, lookAtMat);
+    const lookAtCoreMesh = new THREE.Mesh(lookAtGeo, lookAtMat);
+    lookAtCoreMesh.renderOrder = 10;
+    const lookAtRingGeo = new THREE.TorusGeometry(0.28, 0.018, 8, 28);
+    const lookAtRingMesh = new THREE.Mesh(lookAtRingGeo, lookAtMat);
+    lookAtRingMesh.renderOrder = 10;
+    const lookAtHitGeo = new THREE.SphereGeometry(0.42, 12, 10);
+    const lookAtHitMat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const lookAtHitTarget = new THREE.Mesh(lookAtHitGeo, lookAtHitMat);
     lookAtHitTarget.renderOrder = 10;
+    lookAtTargetGroup.add(lookAtCoreMesh, lookAtRingMesh, lookAtHitTarget);
     const sightGeo = new THREE.BufferGeometry().setFromPoints([
       new THREE.Vector3(0, 4.5, 0),
-      new THREE.Vector3(0, 4.4, -10),
+      new THREE.Vector3(0, 4.4, -4.5),
     ]);
     const sightMat = new THREE.LineBasicMaterial({
       color: 0x38d9ff,
       transparent: true,
-      opacity: 0.32,
+      opacity: 0.36,
       depthWrite: false,
     });
     const sightLine = new THREE.Line(sightGeo, sightMat);
     sightLine.frustumCulled = false;
-    lookAtGroup.add(lookAtHitTarget, sightLine);
+    lookAtGroup.add(lookAtTargetGroup, sightLine);
     scene.add(lookAtGroup);
-    const lookAtVisual = { group: lookAtGroup, hitTarget: lookAtHitTarget, sightLine };
+    const lookAtVisual = {
+      group: lookAtGroup,
+      targetGroup: lookAtTargetGroup,
+      hitTarget: lookAtHitTarget,
+      mat: lookAtMat,
+      sightLine,
+    };
 
     // Pinned Hand Floor/Wrist Indicators
     const pinHandGeo = new THREE.RingGeometry(0.14, 0.19, 24);
@@ -605,6 +696,9 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     scene.add(comGroup);
     const comVisual = { group: comGroup, discMat: comDiscMat, ringMat: comRingMat, plumbLine: comPlumbLine, lineMat: comLineMat };
 
+    const rigBones = createRigBoneSkeleton();
+    scene.add(rigBones.group);
+
     const transform = new TransformControls(camera, renderer.domElement);
     transform.setSize(0.68);
     transform.setSpace("local");
@@ -631,6 +725,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       compareRigs,
       compareGhostGroup,
       trailGroup,
+      rigBones,
       gridMesh,
       faceCanvasTexture: faceTex,
     };
@@ -733,10 +828,10 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         st.updateHeadLookAtTarget(targetVec, true);
         const fkLookAfter = evaluateFK(st.getLatestPose());
         syncRigMeshesFromFK(sceneRefs.current.rigMeshes, fkLookAfter);
-        lookAtHitTarget.position.set(targetVec[0], targetVec[1], targetVec[2]);
-        const headC = fkLookAfter.Head.center;
+        lookAtTargetGroup.position.set(targetVec[0], targetVec[1], targetVec[2]);
+        const headEye = getNeckEyeOrigin(fkLookAfter.Torso);
         const linePos = sightLine.geometry.attributes.position as THREE.BufferAttribute;
-        linePos.setXYZ(0, headC[0], headC[1], headC[2]);
+        linePos.setXYZ(0, headEye[0], headEye[1], headEye[2]);
         linePos.setXYZ(1, targetVec[0], targetVec[1], targetVec[2]);
         linePos.needsUpdate = true;
         setDragReadout({
@@ -961,12 +1056,24 @@ export function ViewportStage({ store }: { store: StudioStore }) {
 
     let lastCancelAt = 0;
     const cancelActiveGizmoDrag = () => {
+      if (directLookAtDragRef.current) {
+        lastCancelAt = performance.now();
+        directLookAtDragRef.current = null;
+        setDragReadout(null);
+        storeRef.current.cancelTransaction();
+        orbit.enabled = true;
+        renderer.domElement.style.cursor = "";
+        syncRigMeshesFromFK(sceneRefs.current.rigMeshes, evaluateFK(storeRef.current.getLatestPose()));
+        setDragEndSeq((n) => n + 1);
+        return;
+      }
       if (directTrailDragRef.current) {
         lastCancelAt = performance.now();
         directTrailDragRef.current = null;
         setDragReadout(null);
         storeRef.current.cancelTransaction();
         orbit.enabled = true;
+        renderer.domElement.style.cursor = "";
         syncRigMeshesFromFK(sceneRefs.current.rigMeshes, evaluateFK(storeRef.current.getLatestPose()));
         setDragEndSeq((n) => n + 1);
         return;
@@ -990,7 +1097,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       if (
         e.type === "keydown" &&
         e.key === "Escape" &&
-        (sceneRefs.current.isDraggingGizmo || Boolean(directTrailDragRef.current))
+        (sceneRefs.current.isDraggingGizmo || Boolean(directTrailDragRef.current) || Boolean(directLookAtDragRef.current))
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -1035,7 +1142,10 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     };
 
     const onMouseDownCancel = (e: MouseEvent) => {
-      if (e.button === 2 && (sceneRefs.current.isDraggingGizmo || Boolean(directTrailDragRef.current))) {
+      if (
+        e.button === 2 &&
+        (sceneRefs.current.isDraggingGizmo || Boolean(directTrailDragRef.current) || Boolean(directLookAtDragRef.current))
+      ) {
         e.preventDefault();
         e.stopPropagation();
         cancelActiveGizmoDrag();
@@ -1043,7 +1153,11 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     };
     const onPointerDown = (e: PointerEvent) => {
       if (e.button === 2) {
-        if (sceneRefs.current.isDraggingGizmo || Boolean(directTrailDragRef.current)) {
+        if (
+          sceneRefs.current.isDraggingGizmo ||
+          Boolean(directTrailDragRef.current) ||
+          Boolean(directLookAtDragRef.current)
+        ) {
           e.preventDefault();
           e.stopPropagation();
           cancelActiveGizmoDrag();
@@ -1054,6 +1168,31 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         return;
       }
       if (e.button !== 0) return;
+
+      // Priority 0: Direct 1-motion click-and-drag on Head Look-At 3D target reticle
+      if (!transform.axis && storeRef.current.headLookAtEnabled) {
+        raycaster.setFromCamera(getNdc(e.clientX, e.clientY), camera);
+        const lookHits = raycaster.intersectObject(lookAtVisual.hitTarget, false);
+        if (lookHits.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          const camNormal = camera.getWorldDirection(new THREE.Vector3()).negate();
+          const worldPos = lookAtVisual.targetGroup.position.clone();
+          const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camNormal, worldPos);
+          directLookAtDragRef.current = {
+            plane,
+            prevHit: worldPos.clone(),
+            accumWorld: worldPos.clone(),
+            downXY: [e.clientX, e.clientY],
+            moved: false,
+          };
+          orbit.enabled = false;
+          renderer.domElement.style.cursor = "grabbing";
+          setActiveTrailNode(null);
+          storeRef.current.beginTransaction("Move Head Look-At Target");
+          return;
+        }
+      }
 
       // Priority 1: Direct click-and-drag on any 3D Motion Path node (never hijack active node's TransformControls axes)
       if (!transform.axis && storeRef.current.overlays.trails && sceneRefs.current.trailNodeMeshes.length > 0) {
@@ -1097,6 +1236,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       if (
         sceneRefs.current.isDraggingGizmo ||
         Boolean(directTrailDragRef.current) ||
+        Boolean(directLookAtDragRef.current) ||
         performance.now() - lastCancelAt < 400
       ) {
         e.preventDefault();
@@ -1140,6 +1280,41 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     window.addEventListener("contextmenu", onContextMenu, true);
 
     const onWindowTrailMove = (e: PointerEvent) => {
+      const lookDrag = directLookAtDragRef.current;
+      if (lookDrag) {
+        if (Math.hypot(e.clientX - lookDrag.downXY[0], e.clientY - lookDrag.downXY[1]) > 4) {
+          lookDrag.moved = true;
+        }
+        raycaster.setFromCamera(getNdc(e.clientX, e.clientY), camera);
+        if (!raycaster.ray.intersectPlane(lookDrag.plane, planeHitVec)) return;
+        const scale = shiftHeldRef.current ? 0.25 : 1.0;
+        const step = planeHitVec.clone().sub(lookDrag.prevHit).multiplyScalar(scale);
+        lookDrag.prevHit.copy(planeHitVec);
+        lookDrag.accumWorld.add(step);
+
+        const targetVec: Vec3 = [
+          Math.round(lookDrag.accumWorld.x * 100) / 100,
+          Math.round(lookDrag.accumWorld.y * 100) / 100,
+          Math.round(lookDrag.accumWorld.z * 100) / 100,
+        ];
+        const st = storeRef.current;
+        st.updateHeadLookAtTarget(targetVec, true);
+        const fkAfter = evaluateFK(st.getLatestPose());
+        syncRigMeshesFromFK(sceneRefs.current.rigMeshes, fkAfter);
+        lookAtTargetGroup.position.set(targetVec[0], targetVec[1], targetVec[2]);
+        const headEye = getNeckEyeOrigin(fkAfter.Torso);
+        const linePos = sightLine.geometry.attributes.position as THREE.BufferAttribute;
+        linePos.setXYZ(0, headEye[0], headEye[1], headEye[2]);
+        linePos.setXYZ(1, targetVec[0], targetVec[1], targetVec[2]);
+        linePos.needsUpdate = true;
+        setDragReadout({
+          label: getStrings(st.locale).lookAtTargetReadout,
+          detail: `(${targetVec[0].toFixed(1)}, ${targetVec[1].toFixed(1)}, ${targetVec[2].toFixed(1)})`,
+          precision: shiftHeldRef.current,
+        });
+        return;
+      }
+
       const drag = directTrailDragRef.current;
       if (!drag) return;
       if (Math.hypot(e.clientX - drag.downXY[0], e.clientY - drag.downXY[1]) > 4) {
@@ -1167,6 +1342,23 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     };
 
     const onWindowTrailUp = () => {
+      const lookDrag = directLookAtDragRef.current;
+      if (lookDrag) {
+        directLookAtDragRef.current = null;
+        orbit.enabled = true;
+        renderer.domElement.style.cursor = "";
+        setDragReadout(null);
+        if (lookDrag.moved) {
+          storeRef.current.commitTransaction();
+          setActiveLookAtGizmo(true);
+          setDragEndSeq((n) => n + 1);
+        } else {
+          storeRef.current.cancelTransaction();
+          setActiveLookAtGizmo(true);
+        }
+        return;
+      }
+
       const drag = directTrailDragRef.current;
       if (!drag) return;
       directTrailDragRef.current = null;
@@ -1185,13 +1377,48 @@ export function ViewportStage({ store }: { store: StudioStore }) {
     window.addEventListener("pointermove", onWindowTrailMove);
     window.addEventListener("pointerup", onWindowTrailUp);
 
+    const setLookAtHoverStyle = (hovered: boolean) => {
+      lookAtVisual.targetGroup.scale.setScalar(hovered ? 1.18 : 1.0);
+      lookAtVisual.mat.color.setHex(hovered ? 0x7ae7ff : 0x38d9ff);
+    };
+
+    const setShoulderHoverStyle = (hovered: boolean) => {
+      const isActive = storeRef.current.torsoControlPart === "shoulders";
+      shoulderBar.mat.opacity = isActive ? 0.92 : hovered ? 0.85 : 0.42;
+    };
+
     const onPointerMove = (e: PointerEvent) => {
-      if (directTrailDragRef.current) return;
+      if (directTrailDragRef.current || directLookAtDragRef.current) return;
       if (sceneRefs.current.isDraggingGizmo || e.buttons !== 0 || transform.axis) {
+        setLookAtHoverStyle(false);
+        setShoulderHoverStyle(false);
         updateHovered(null, null);
         return;
       }
       raycaster.setFromCamera(getNdc(e.clientX, e.clientY), camera);
+      if (storeRef.current.headLookAtEnabled) {
+        const lookHits = raycaster.intersectObject(lookAtVisual.hitTarget, false);
+        if (lookHits.length > 0) {
+          setLookAtHoverStyle(true);
+          setShoulderHoverStyle(false);
+          updateHovered(null, null);
+          renderer.domElement.style.cursor = "grab";
+          return;
+        }
+      }
+      setLookAtHoverStyle(false);
+
+      if (storeRef.current.selectedJoint === "Torso") {
+        const shHits = raycaster.intersectObjects(shoulderBar.hitTargets, false);
+        if (shHits.length > 0) {
+          setShoulderHoverStyle(true);
+          updateHovered("Torso", null);
+          renderer.domElement.style.cursor = "pointer";
+          return;
+        }
+      }
+      setShoulderHoverStyle(false);
+
       if (storeRef.current.overlays.trails && sceneRefs.current.trailNodeMeshes.length > 0) {
         const trailHits = raycaster.intersectObjects(sceneRefs.current.trailNodeMeshes, false);
         if (trailHits.length > 0) {
@@ -1204,20 +1431,42 @@ export function ViewportStage({ store }: { store: StudioStore }) {
           }
         }
       }
-      const meshes = Object.values(sceneRefs.current.rigMeshes).filter(Boolean) as THREE.Mesh[];
-      const hits = raycaster.intersectObjects(meshes, false);
-      const hitName = hits.length > 0 ? ((hits[0].object.userData.jointName as JointName | undefined) ?? null) : null;
+      if (storeRef.current.overlays.bones && sceneRefs.current.rigBones) {
+        const boneHits = raycaster.intersectObjects(sceneRefs.current.rigBones.pickTargets, false);
+        if (boneHits.length > 0) {
+          const bName = boneHits[0].object.userData.jointName as JointName | undefined;
+          if (bName) {
+            updateHovered(bName, null);
+            return;
+          }
+        }
+      }
+      const meshesMove = Object.values(sceneRefs.current.rigMeshes).filter(Boolean) as THREE.Mesh[];
+      const hitsMove = raycaster.intersectObjects(meshesMove, false);
+      const hitName = hitsMove.length > 0 ? ((hitsMove[0].object.userData.jointName as JointName | undefined) ?? null) : null;
       updateHovered(hitName, null);
     };
-    const onPointerLeave = () => updateHovered(null, null);
+    const onPointerLeave = () => {
+      setLookAtHoverStyle(false);
+      setShoulderHoverStyle(false);
+      updateHovered(null, null);
+    };
     const onPointerUp = (e: PointerEvent) => {
-      if (!pointerDownXY || e.button !== 0 || sceneRefs.current.isDraggingGizmo || directTrailDragRef.current) return;
+      if (
+        !pointerDownXY ||
+        e.button !== 0 ||
+        sceneRefs.current.isDraggingGizmo ||
+        directTrailDragRef.current ||
+        directLookAtDragRef.current
+      ) {
+        return;
+      }
       const moved = Math.hypot(e.clientX - pointerDownXY[0], e.clientY - pointerDownXY[1]);
       pointerDownXY = null;
       if (moved > 4) return;
       raycaster.setFromCamera(getNdc(e.clientX, e.clientY), camera);
       if (storeRef.current.headLookAtEnabled) {
-        const lookHits = raycaster.intersectObject(lookAtHitTarget, false);
+        const lookHits = raycaster.intersectObject(lookAtVisual.hitTarget, false);
         if (lookHits.length > 0) {
           setActiveTrailNode(null);
           setActiveLookAtGizmo(true);
@@ -1233,10 +1482,25 @@ export function ViewportStage({ store }: { store: StudioStore }) {
           return;
         }
       }
-      const meshes = Object.values(sceneRefs.current.rigMeshes).filter(Boolean) as THREE.Mesh[];
-      const hits = raycaster.intersectObjects(meshes, false);
-      if (hits.length > 0) {
-        const hitName = hits[0].object.userData.jointName as JointName | undefined;
+      if (storeRef.current.overlays.bones && sceneRefs.current.rigBones) {
+        const boneHits = raycaster.intersectObjects(sceneRefs.current.rigBones.pickTargets, false);
+        if (boneHits.length > 0) {
+          const bName = boneHits[0].object.userData.jointName as JointName | undefined;
+          if (bName) {
+            setActiveTrailNode(null);
+            setActiveLookAtGizmo(false);
+            if (bName === "Torso" && storeRef.current.torsoControlPart === "shoulders") {
+              storeRef.current.setTorsoControlPart("torso");
+            }
+            storeRef.current.setSelectedJoint(bName);
+            return;
+          }
+        }
+      }
+      const meshesUp = Object.values(sceneRefs.current.rigMeshes).filter(Boolean) as THREE.Mesh[];
+      const hitsUp = raycaster.intersectObjects(meshesUp, false);
+      if (hitsUp.length > 0) {
+        const hitName = hitsUp[0].object.userData.jointName as JointName | undefined;
         if (hitName) {
           setActiveTrailNode(null);
           setActiveLookAtGizmo(false);
@@ -1413,6 +1677,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       const prevComVis = comGroup.visible;
       const prevPinLVis = pinLeftMesh.visible;
       const prevPinRVis = pinRightMesh.visible;
+      const prevBonesVis = rigBones.group.visible;
 
       transform.getHelper().visible = false;
       trailGroup.visible = false;
@@ -1422,6 +1687,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       comGroup.visible = false;
       pinLeftMesh.visible = false;
       pinRightMesh.visible = false;
+      rigBones.group.visible = false;
       compareRigs.forEach((c) => {
         c.root.visible = false;
         c.ring.visible = false;
@@ -1459,7 +1725,8 @@ export function ViewportStage({ store }: { store: StudioStore }) {
           storeRef.current.skin,
           storeRef.current.selectedJoint,
           null,
-          propRoots
+          propRoots,
+          false
         );
 
         for (let col = 0; col < views.length; col++) {
@@ -1506,6 +1773,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       comGroup.visible = prevComVis;
       pinLeftMesh.visible = prevPinLVis;
       pinRightMesh.visible = prevPinRVis;
+      rigBones.group.visible = prevBonesVis;
       compareRigs.forEach((c, idx) => {
         c.root.visible = prevGhosts[idx];
         c.ring.visible = prevRings[idx];
@@ -1592,6 +1860,7 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       disposeObject3DGroup(shoulderGroup);
       disposeObject3DGroup(lookAtGroup);
       disposeObject3DGroup(comGroup);
+      disposeRigBoneSkeleton(rigBones);
       pinHandGeo.dispose();
       pinHandMat.dispose();
       compareRigs.forEach((c) => {
@@ -1649,8 +1918,17 @@ export function ViewportStage({ store }: { store: StudioStore }) {
       store.skin,
       store.selectedJoint,
       hoveredJoint,
-      propRoots
+      propRoots,
+      store.overlays.xrayRig && !isSnapshotRoute()
     );
+
+    if (refs.rigBones) {
+      const showBones = store.overlays.bones && !isSnapshotRoute();
+      refs.rigBones.group.visible = showBones;
+      if (showBones) {
+        syncRigBoneSkeletonFromFK(refs.rigBones, fk, store.currentPose, store.selectedJoint, hoveredJoint);
+      }
+    }
 
     const useLookAtGizmo = Boolean(activeLookAtGizmo && store.headLookAtEnabled && refs.lookAtProxy);
     const trailNodeStillExists = Boolean(
@@ -1730,15 +2008,15 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         refs.shoulderBar.mat.opacity = store.torsoControlPart === "shoulders" ? 0.92 : 0.42;
       }
     }
-    if (refs.lookAtVisual && !refs.isDraggingGizmo) {
+    if (refs.lookAtVisual && !refs.isDraggingGizmo && !directLookAtDragRef.current) {
       const showLook = store.headLookAtEnabled && !isSnapshotRoute();
       refs.lookAtVisual.group.visible = showLook;
       if (showLook) {
         const lt = store.headLookAtTarget;
-        const hc = fk.Head.center;
-        refs.lookAtVisual.hitTarget.position.set(lt[0], lt[1], lt[2]);
+        const headEye = getNeckEyeOrigin(fk.Torso);
+        refs.lookAtVisual.targetGroup.position.set(lt[0], lt[1], lt[2]);
         const posAttr = refs.lookAtVisual.sightLine.geometry.attributes.position as THREE.BufferAttribute;
-        posAttr.setXYZ(0, hc[0], hc[1], hc[2]);
+        posAttr.setXYZ(0, headEye[0], headEye[1], headEye[2]);
         posAttr.setXYZ(1, lt[0], lt[1], lt[2]);
         posAttr.needsUpdate = true;
       }
@@ -1992,6 +2270,17 @@ export function ViewportStage({ store }: { store: StudioStore }) {
               const denseKeys = trackKeys.length > 20;
               for (let kIdx = 0; kIdx < trackKeys.length; kIdx++) {
                 const f = Math.max(0, Math.min(effectiveTrailClip.durationFrames, Math.round(trackKeys[kIdx].frame)));
+                // Avoid drawing a duplicate overlapping node on closed loops at f[dur] == f0
+                if (
+                  effectiveTrailClip.loop &&
+                  f === effectiveTrailClip.durationFrames &&
+                  f > 0 &&
+                  Math.round(trackKeys[0]?.frame ?? -1) === 0 &&
+                  store.frame !== f &&
+                  pts[pts.length - 1].distanceTo(pts[0]) < 0.03
+                ) {
+                  continue;
+                }
                 const isRealKey = realKeyFrames.has(f);
                 const isSelNode = activeTrailNode?.joint === jName && activeTrailNode.frame === f;
                 const isHovNode = hoveredTrailKey === `${jName}:${f}`;
@@ -2166,12 +2455,68 @@ export function ViewportStage({ store }: { store: StudioStore }) {
           : store.selectedJoint === "Left Leg" || store.selectedJoint === "Right Leg"
             ? t.nowBarLeg
             : store.selectedJoint === "Head"
-              ? t.nowBarHead
+              ? store.headLookAtEnabled
+                ? t.nowBarHeadTarget
+                : store.stabilizeHead
+                  ? t.nowBarHeadHorizon
+                  : t.nowBarHeadFree
               : t.nowBarRoot;
+
+  const rotoSession = !isSnapshotRoute() ? rotoscope?.session ?? null : null;
+  const rotoVisible = Boolean(rotoSession && rotoscope?.visible);
+  const rotoFrameIdx = rotoSession
+    ? Math.max(0, Math.min(rotoSession.frameCount - 1, Math.round(store.frame + (rotoscope?.frameOffset ?? 0))))
+    : 0;
+  const rotoFrameData = rotoSession?.frames[rotoFrameIdx] ?? null;
+  const rotoSolvedData = rotoscope?.solvedFrames?.[rotoFrameIdx] ?? null;
+
+  const rotoBox = (() => {
+    if (!rotoSession || rotoSession.width <= 0 || rotoSession.height <= 0) return { w: 640, h: 360 };
+    const vidAspect = rotoSession.width / rotoSession.height;
+    const stageAspect = stageSize.w / Math.max(1, stageSize.h);
+    if (stageAspect > vidAspect) {
+      return { w: stageSize.h * vidAspect, h: stageSize.h };
+    }
+    return { w: stageSize.w, h: stageSize.w / vidAspect };
+  })();
+
+  const effectiveLandmarks = (() => {
+    if (!rotoFrameData) return null;
+    const base = { ...rotoFrameData.landmarks2d };
+    const manual = rotoscope?.pinsByFrame?.[rotoFrameIdx];
+    if (manual) {
+      for (const k of Object.keys(manual) as RotoscopeLandmarkKey[]) {
+        const pt = manual[k];
+        if (pt) base[k] = pt;
+      }
+    }
+    return base;
+  })();
+
+  const handlePinPointer = (clientX: number, clientY: number, key: RotoscopeLandmarkKey) => {
+    const svg = rotoSvgRef.current;
+    if (!svg || !onUpdatePin) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return;
+    const uVis = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const v = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const u = rotoscope?.flipX ? 1 - uVis : uVis;
+    onUpdatePin(rotoFrameIdx, key, [Math.round(u * 10000) / 10000, Math.round(v * 10000) / 10000]);
+  };
 
   return (
     <main
+      ref={stageMainRef}
       className="flex-1 relative min-w-0 min-h-0 studio-stage-bg select-none overflow-hidden"
+      onPointerMove={(e) => {
+        if (draggingPin) handlePinPointer(e.clientX, e.clientY, draggingPin);
+      }}
+      onPointerUp={() => {
+        if (draggingPin) setDraggingPin(null);
+      }}
+      onPointerCancel={() => {
+        if (draggingPin) setDraggingPin(null);
+      }}
       onDragOver={(e) => {
         if (e.dataTransfer?.types.includes("Files")) {
           e.preventDefault();
@@ -2189,7 +2534,153 @@ export function ViewportStage({ store }: { store: StudioStore }) {
         if (file) void store.importExternalFile(file, false);
       }}
     >
-      <div ref={mountRef} className="w-full h-full" />
+      {/* Rotoscope Reference Frame Layer (Behind or X-Ray) */}
+      {rotoVisible && rotoFrameData && rotoscope && (
+        <div
+          className={`absolute inset-0 flex items-center justify-center pointer-events-none ${
+            rotoscope.layerMode === "xray" ? "z-[2]" : "z-0"
+          }`}
+        >
+          <div
+            style={{
+              width: `${rotoBox.w}px`,
+              height: `${rotoBox.h}px`,
+              opacity: rotoscope.opacity,
+              transform: `translate(${rotoscope.offsetX}%, ${rotoscope.offsetY}%) scale(${rotoscope.scale}) scaleX(${rotoscope.flipX ? -1 : 1})`,
+              transformOrigin: "center center",
+            }}
+            className="relative"
+          >
+            <img
+              src={rotoFrameData.url}
+              alt={`Rotoscope f${rotoFrameIdx}`}
+              draggable={false}
+              className="w-full h-full object-fill rounded-sm"
+            />
+          </div>
+        </div>
+      )}
+
+      <div ref={mountRef} className="w-full h-full relative z-[1]" />
+
+      {/* Rotoscope Silhouette + 2D Bone / Interactive Pin Overlay */}
+      {rotoVisible && rotoFrameData && rotoscope && (rotoscope.showSkeleton || rotoscope.pinMode) && (
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-[3]">
+          <div
+            style={{
+              width: `${rotoBox.w}px`,
+              height: `${rotoBox.h}px`,
+              transform: `translate(${rotoscope.offsetX}%, ${rotoscope.offsetY}%) scale(${rotoscope.scale}) scaleX(${rotoscope.flipX ? -1 : 1})`,
+              transformOrigin: "center center",
+            }}
+            className="relative"
+          >
+            <svg
+              ref={rotoSvgRef}
+              viewBox="0 0 1000 1000"
+              preserveAspectRatio="none"
+              className="w-full h-full overflow-visible"
+            >
+              {rotoFrameData.contour.length >= 3 && (
+                <polygon
+                  points={rotoFrameData.contour.map(([u, v]) => `${u * 1000},${v * 1000}`).join(" ")}
+                  fill="rgba(56, 217, 255, 0.08)"
+                  stroke="#38D9FF"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                />
+              )}
+
+              {/* Projected 3D solved points (ghost reference if solved) */}
+              {rotoSolvedData &&
+                ROTO_BONE_LINKS.map(([a, b]) => {
+                  const pa = rotoSolvedData.projected2d[a];
+                  const pb = rotoSolvedData.projected2d[b];
+                  if (!pa || !pb) return null;
+                  return (
+                    <line
+                      key={`proj-${a}-${b}`}
+                      x1={pa[0] * 1000}
+                      y1={pa[1] * 1000}
+                      x2={pb[0] * 1000}
+                      y2={pb[1] * 1000}
+                      stroke="rgba(255,255,255,0.45)"
+                      strokeWidth={2}
+                      strokeDasharray="3 3"
+                    />
+                  );
+                })}
+
+              {/* Detected / Pinned 2D Bones */}
+              {effectiveLandmarks &&
+                ROTO_BONE_LINKS.map(([a, b, color]) => {
+                  const pa = effectiveLandmarks[a];
+                  const pb = effectiveLandmarks[b];
+                  if (!pa || !pb) return null;
+                  return (
+                    <line
+                      key={`bone-${a}-${b}`}
+                      x1={pa[0] * 1000}
+                      y1={pa[1] * 1000}
+                      x2={pb[0] * 1000}
+                      y2={pb[1] * 1000}
+                      stroke={color}
+                      strokeOpacity={0.85}
+                      strokeWidth={3}
+                    />
+                  );
+                })}
+
+              {effectiveLandmarks &&
+                (Object.keys(ROTO_PIN_STYLE) as RotoscopeLandmarkKey[]).map((key) => {
+                  const pt = effectiveLandmarks[key];
+                  if (!pt) return null;
+                  const meta = ROTO_PIN_STYLE[key];
+                  const isPinned = Boolean(rotoscope.pinsByFrame?.[rotoFrameIdx]?.[key]);
+                  const conf = rotoFrameData.confidences?.[key] ?? 1.0;
+                  const radius = rotoscope.pinMode ? (meta.primary ? 12 : 8.5) : meta.primary ? 7 : 4.5;
+                  return (
+                    <g
+                      key={key}
+                      transform={`translate(${pt[0] * 1000}, ${pt[1] * 1000})`}
+                      className={rotoscope.pinMode ? "pointer-events-auto cursor-grab active:cursor-grabbing" : ""}
+                      onPointerDown={(e) => {
+                        if (!rotoscope.pinMode) return;
+                        e.stopPropagation();
+                        e.preventDefault();
+                        setDraggingPin(key);
+                      }}
+                    >
+                      <circle
+                        r={radius}
+                        fill={meta.color}
+                        fillOpacity={isPinned ? 0.96 : conf >= 0.55 ? 0.78 : 0.45}
+                        stroke={isPinned ? "#FFFFFF" : "#111214"}
+                        strokeWidth={isPinned ? 3 : 1.8}
+                        strokeDasharray={!isPinned && conf < 0.55 ? "3 2" : undefined}
+                      />
+                      {rotoscope.pinMode && (
+                        <text
+                          y={3.5}
+                          textAnchor="middle"
+                          fontSize={meta.primary ? 9.5 : 7.5}
+                          fontWeight="700"
+                          fill="#111214"
+                          style={{
+                            transform: rotoscope.flipX ? "scaleX(-1)" : undefined,
+                            pointerEvents: "none",
+                          }}
+                        >
+                          {meta.label}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+            </svg>
+          </div>
+        </div>
+      )}
 
       {/* Drag & Drop External Asset / Project / .blend Overlay */}
       {dragOverFile && (
@@ -2323,6 +2814,20 @@ export function ViewportStage({ store }: { store: StudioStore }) {
             }`}
           >
             <Layers className="w-3.5 h-3.5" />
+          </button>
+        </ProTooltip>
+
+        <ProTooltip label={t.bonesTitle.replace(/\s*\([^)]*\)/, "")} shortcut="B">
+          <button
+            type="button"
+            onClick={() => store.setOverlays((o) => ({ ...o, bones: !o.bones }))}
+            aria-label={t.bonesTitle}
+            className={`pro-snap w-8 h-8 rounded-full flex items-center justify-center relative ${
+              store.overlays.bones ? "bg-[#2D2F36] text-[#38D9FF]" : "text-[#6E737F] hover:text-[#F2F3F5]"
+            }`}
+          >
+            <Bone className="w-3.5 h-3.5" />
+            {store.overlays.bones && <span className="absolute bottom-1 w-1 h-1 rounded-full bg-[#38D9FF]" />}
           </button>
         </ProTooltip>
 

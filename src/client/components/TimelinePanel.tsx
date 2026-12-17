@@ -22,9 +22,14 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  getKeyframeEffectiveAxisMode,
+  getTrackBezierHandleVisibility,
+  moveTrackKeyframes,
+  retimeTrackKeyframes,
+} from "../../shared/keyframeOps.js";
+import {
   cloneTracksFast,
-  evaluateClipPose,
-  resolveKeyframeTangentHandles,
+  resolveSegmentBezierControls,
   sampleTrackAtFrame,
 } from "../../shared/kinematics.js";
 import { R6_HIERARCHY_ORDER } from "../../shared/rigSchema.js";
@@ -93,7 +98,7 @@ function DurationScrubControl({
   duration: number;
   label: string;
   title: string;
-  onCommit: (nextDuration: number) => void;
+  onCommit: (nextDuration: number, proportional?: boolean) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -113,13 +118,13 @@ function DurationScrubControl({
       latestRef.current = next;
       setPreviewVal(next);
     };
-    const onUp = () => {
+    const onUp = (e: PointerEvent) => {
       if (!activeRef.current) return;
       activeRef.current = false;
       document.body.style.cursor = "";
       setPreviewVal(null);
       if (movedRef.current) {
-        onCommit(latestRef.current);
+        onCommit(latestRef.current, e.shiftKey);
       } else {
         setDraft(String(startValRef.current));
         setEditing(true);
@@ -214,6 +219,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
         baseTracks: Partial<Record<JointName, Keyframe[]>>;
         targets: KeyRef[];
         duration: number;
+        loop: boolean;
       }
     | {
         kind: "retime";
@@ -224,6 +230,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
         baseTracks: Partial<Record<JointName, Keyframe[]>>;
         targets: KeyRef[];
         duration: number;
+        loop: boolean;
       }
     | {
         kind: "curveKey";
@@ -335,96 +342,52 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
 
       if (ds.kind === "keys") {
         const deltaFrames = Math.round((e.clientX - ds.startX) / pxPerFrame);
-        const nextTracks = cloneTracksFast(ds.baseTracks);
-        const movedSet = new Map<JointName, Set<number>>();
-        for (const ref of ds.targets) {
-          if (!movedSet.has(ref.joint)) movedSet.set(ref.joint, new Set());
-          movedSet.get(ref.joint)!.add(ref.frame);
-        }
-
-        const nextSel: KeyRef[] = [];
-        for (const [joint, origFrames] of movedSet.entries()) {
-          const origList = ds.baseTracks[joint] ?? [];
-          const kept = ds.copy
-            ? [...origList]
-            : origList.filter((k) => !origFrames.has(k.frame));
-          const mapByFrame = new Map<number, Keyframe>(kept.map((k) => [k.frame, k]));
-          for (const f0 of origFrames) {
-            const src = origList.find((k) => k.frame === f0);
-            if (!src) continue;
-            const f1 = Math.max(0, Math.min(ds.duration, f0 + deltaFrames));
-            mapByFrame.set(f1, {
-              ...src,
-              frame: f1,
-              pos: src.pos ? [...src.pos] : undefined,
-              rotDeg: [...src.rotDeg],
-            });
-            nextSel.push({ joint, frame: f1 });
-          }
-          nextTracks[joint] = [...mapByFrame.values()].sort((a, b) => a.frame - b.frame);
-        }
-        store.setSelectedKeys(nextSel);
+        const moved = moveTrackKeyframes(ds.baseTracks, ds.targets, deltaFrames, ds.duration, ds.copy, ds.loop);
+        store.setSelectedKeys(moved.selected);
         store.applyTrackOverride(
-          nextTracks,
-          ds.copy ? `Duplicate ${nextSel.length} key(s)` : `Move ${nextSel.length} key(s)`,
+          moved.tracks,
+          ds.copy ? `Duplicate ${moved.selected.length} key(s)` : `Move ${moved.selected.length} key(s)`,
           true
         );
         return;
       }
 
       if (ds.kind === "retime") {
-        const span = Math.max(1, ds.maxF - ds.minF);
         const pointerF = frameFromClientX(e.clientX);
         const newMin = ds.edge === "left" ? Math.min(ds.maxF - 1, Math.max(0, pointerF)) : ds.minF;
         const newMax =
           ds.edge === "right" ? Math.max(ds.minF + 1, Math.min(ds.duration, pointerF)) : ds.maxF;
-        const nextTracks = cloneTracksFast(ds.baseTracks);
-        const nextSel: KeyRef[] = [];
-
-        const grouped = new Map<JointName, Set<number>>();
-        for (const ref of ds.targets) {
-          if (!grouped.has(ref.joint)) grouped.set(ref.joint, new Set());
-          grouped.get(ref.joint)!.add(ref.frame);
-        }
-
-        for (const [joint, frames] of grouped.entries()) {
-          const origList = ds.baseTracks[joint] ?? [];
-          const untouched = origList.filter((k) => !frames.has(k.frame));
-          const mapByFrame = new Map<number, Keyframe>(untouched.map((k) => [k.frame, k]));
-          for (const f0 of frames) {
-            const src = origList.find((k) => k.frame === f0);
-            if (!src) continue;
-            const u = (f0 - ds.minF) / span;
-            const f1 = Math.max(0, Math.min(ds.duration, Math.round(newMin + u * (newMax - newMin))));
-            mapByFrame.set(f1, {
-              ...src,
-              frame: f1,
-              pos: src.pos ? [...src.pos] : undefined,
-              rotDeg: [...src.rotDeg],
-            });
-            nextSel.push({ joint, frame: f1 });
-          }
-          nextTracks[joint] = [...mapByFrame.values()].sort((a, b) => a.frame - b.frame);
-        }
-        store.setSelectedKeys(nextSel);
-        store.applyTrackOverride(nextTracks, "Retime Selection", true);
+        const retimed = retimeTrackKeyframes(
+          ds.baseTracks,
+          ds.targets,
+          ds.minF,
+          ds.maxF,
+          newMin,
+          newMax,
+          ds.duration,
+          ds.loop
+        );
+        store.setSelectedKeys(retimed.selected);
+        store.applyTrackOverride(retimed.tracks, "Retime Selection", true);
         return;
       }
 
       if (ds.kind === "curveKey") {
         const dy = e.clientY - ds.startY;
-        const nextVal = Math.round((ds.startVal - dy / ds.yScale) * 100) / 100;
-        const joint = store.selectedJoint;
-        const kfPose = evaluateClipPose(store.getLatestClip(), ds.kfFrame)[joint];
-        if (store.curveChannel === "rot") {
-          const rot = [...kfPose.rotDeg] as [number, number, number];
-          rot[ds.axis] = Math.max(-360, Math.min(360, nextVal));
-          store.updateJointAtFrame(joint, ds.kfFrame, { rotDeg: rot }, `Curve ${joint}`, true);
-        } else {
-          const pos = [...kfPose.pos] as [number, number, number];
-          pos[ds.axis] = Math.max(-8, Math.min(8, nextVal));
-          store.updateJointAtFrame(joint, ds.kfFrame, { pos }, `Curve Pos ${joint}`, true);
-        }
+        const rawVal = ds.startVal - dy / ds.yScale;
+        const nextVal =
+          store.curveChannel === "rot"
+            ? Math.round(rawVal * 100) / 100
+            : Math.round(rawVal * 1000) / 1000;
+        store.updateCurveKeyValue(
+          store.selectedJoint,
+          ds.kfFrame,
+          store.curveChannel,
+          ds.axis,
+          nextVal,
+          `Curve ${store.selectedJoint}`,
+          true
+        );
         return;
       }
 
@@ -481,8 +444,9 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
           const scrollT = sc?.scrollTop ?? 0;
           const hits: KeyRef[] = [];
           R6_HIERARCHY_ORDER.forEach((joint, rIdx) => {
+            const visualRowIdx = rIdx >= 2 ? rIdx + 2 : rIdx + 1;
             const ry =
-              (rIdx + 1) * ROW_HEIGHT + ROW_HEIGHT / 2 + TRANSPORT_HEIGHT + RULER_HEIGHT + 4 - scrollT;
+              visualRowIdx * ROW_HEIGHT + ROW_HEIGHT / 2 + TRANSPORT_HEIGHT + RULER_HEIGHT + 4 - scrollT;
             if (ry < minY || ry > maxY) return;
             for (const k of store.clip.tracks[joint] ?? []) {
               const kx = LEFT_PAD + k.frame * pxPerFrame - scrollL;
@@ -547,6 +511,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
       baseTracks: cloneTracksFast(store.clip.tracks),
       targets,
       duration,
+      loop: store.clip.loop,
     };
   };
 
@@ -577,6 +542,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
       baseTracks: cloneTracksFast(store.clip.tracks),
       targets,
       duration,
+      loop: store.clip.loop,
     };
   };
 
@@ -593,6 +559,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
       baseTracks: cloneTracksFast(store.clip.tracks),
       targets: [...store.selectedKeys],
       duration,
+      loop: store.clip.loop,
     };
   };
 
@@ -626,8 +593,8 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
     [store.clip.markers, pxPerFrame]
   );
 
-  // Master Pose Summary map across all 7 bones
-  const { summaryFrames, summaryPoseMap } = useMemo(() => {
+  // Master Pose Summary map across all 7 bones + Shoulders track (Torso + clavicle Arm keys)
+  const { summaryFrames, summaryPoseMap, shoulderFrames, shoulderPoseMap } = useMemo(() => {
     const map = new Map<number, KeyRef[]>();
     for (const joint of R6_HIERARCHY_ORDER) {
       for (const k of store.clip.tracks[joint] ?? []) {
@@ -636,8 +603,29 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
         else map.set(k.frame, [{ joint, frame: k.frame }]);
       }
     }
-    const frames = [...map.keys()].sort((a, b) => a - b);
-    return { summaryFrames: frames, summaryPoseMap: map };
+    const shMap = new Map<number, KeyRef[]>();
+    const shFrameSet = new Set<number>();
+    for (const k of store.clip.tracks.Torso ?? []) shFrameSet.add(k.frame);
+    for (const arm of ["Left Arm", "Right Arm"] as const) {
+      for (const k of store.clip.tracks[arm] ?? []) {
+        if (k.pos && k.pos.some((v) => Math.abs(v) > 1e-4)) shFrameSet.add(k.frame);
+      }
+    }
+    for (const f of shFrameSet) {
+      const refs: KeyRef[] = [];
+      for (const j of ["Torso", "Left Arm", "Right Arm"] as const) {
+        if ((store.clip.tracks[j] ?? []).some((k) => k.frame === f)) {
+          refs.push({ joint: j, frame: f });
+        }
+      }
+      if (refs.length > 0) shMap.set(f, refs);
+    }
+    return {
+      summaryFrames: [...map.keys()].sort((a, b) => a - b),
+      summaryPoseMap: map,
+      shoulderFrames: [...shMap.keys()].sort((a, b) => a - b),
+      shoulderPoseMap: shMap,
+    };
   }, [store.clip.tracks]);
 
   const selectedTrackKeys = useMemo(
@@ -708,9 +696,21 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
     return { series, axisRanges, valToY, yScales, refRange };
   }, [store.clip.tracks, store.clip.loop, store.selectedJoint, duration, store.curveChannel, axisMask, normalizeCurves]);
 
-  const activeTangentMode: TangentMode =
-    store.currentKeyframe?.[store.curveChannel === "rot" ? "rotTangents" : "posTangents"]?.mode ??
-    "auto_clamped";
+  const activeAxes = useMemo(
+    () => ([0, 1, 2] as const).filter((ax) => axisMask[ax]),
+    [axisMask]
+  );
+  const activeTangentMode: TangentMode = getKeyframeEffectiveAxisMode(
+    store.currentKeyframe ?? undefined,
+    store.curveChannel,
+    activeAxes[0] ?? 0
+  );
+  const currentKeyHasBezier = useMemo(() => {
+    const idx = selectedTrackKeys.findIndex((k) => k.frame === store.frame);
+    if (idx < 0) return false;
+    const vis = getTrackBezierHandleVisibility(selectedTrackKeys, idx, store.clip.loop, duration);
+    return vis.showIn || vis.showOut;
+  }, [selectedTrackKeys, store.frame, store.clip.loop, duration]);
 
   const selectedFrames = store.selectedKeys.map((k) => k.frame);
   const hasRetimeSpan = store.selectedKeys.length >= 2 && new Set(selectedFrames).size >= 2;
@@ -721,7 +721,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
     <section
       aria-label={t.dopeLabel}
       className={`${
-        store.timelineMode === "dope" ? "h-[262px]" : "h-[276px]"
+        store.timelineMode === "dope" ? "h-[286px]" : "h-[276px]"
       } shrink-0 bg-[#18191C] border-t border-white/[0.08] flex select-none`}
     >
       {/* Left Hierarchy / Graph Controls Column */}
@@ -763,8 +763,11 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
             <DurationScrubControl
               duration={duration}
               label={t.durLabel}
-              title={t.durTitle}
-              onCommit={(v) => store.setClip({ ...store.clip, durationFrames: v }, "Resize Duration")}
+              title={`${t.durTitle} · ${t.shiftDurHint}`}
+              onCommit={(v, proportional) => {
+                if (proportional) store.retimeClipDuration(v);
+                else store.resizeClipDuration(v);
+              }}
             />
             {store.selectedKeys.length > 0 && (
               <span className="text-[#FF8F96] text-[9px] truncate">
@@ -852,9 +855,12 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                 </button>
               </div>
 
-              {/* 7 R6 Bone Rows */}
+              {/* 7 R6 Bone Rows (+ Shoulders sub-track directly beneath Torso) */}
               {store.hierarchy.map((joint, rIdx) => {
-                const selected = store.selectedJoint === joint;
+                const selected =
+                  store.selectedJoint === joint && (joint !== "Torso" || store.torsoControlPart === "torso");
+                const shouldersSelected =
+                  store.selectedJoint === "Torso" && store.torsoControlPart === "shoulders";
                 const keys = store.clip.tracks[joint] ?? [];
                 const hasKeyAtCurrent = keys.some((k) => k.frame === store.frame);
                 const isLocked = Boolean(store.lockedJoints[joint]);
@@ -863,86 +869,132 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                 const boneLabel = formatJointLabel(joint, store.locale);
 
                 return (
-                  <div
-                    key={joint}
-                    onClick={() => store.setSelectedJoint(joint)}
-                    style={{ height: ROW_HEIGHT }}
-                    className={`group box-border border-b border-white/[0.04] px-2.5 flex items-center justify-between cursor-pointer transition-colors ${
-                      selected
-                        ? "bg-[#222328] text-[#F2F3F5]"
-                        : rIdx % 2 === 1
-                          ? "bg-[#18191C]/35 text-[#A0A4AE] hover:bg-white/[0.04] hover:text-[#F2F3F5]"
-                          : "text-[#A0A4AE] hover:bg-white/[0.04] hover:text-[#F2F3F5]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          selected ? "bg-[#D93842]" : "bg-transparent"
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span
-                        className={`text-[11px] font-medium truncate ${isHidden ? "opacity-45 line-through" : ""}`}
-                      >
-                        {boneLabel}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {canHide && (
+                  <div key={joint}>
+                    <div
+                      onClick={() => {
+                        if (joint === "Torso") store.setTorsoControlPart("torso");
+                        store.setSelectedJoint(joint);
+                      }}
+                      style={{ height: ROW_HEIGHT }}
+                      className={`group box-border border-b border-white/[0.04] px-2.5 flex items-center justify-between cursor-pointer transition-colors ${
+                        selected
+                          ? "bg-[#222328] text-[#F2F3F5]"
+                          : rIdx % 2 === 1
+                            ? "bg-[#18191C]/35 text-[#A0A4AE] hover:bg-white/[0.04] hover:text-[#F2F3F5]"
+                            : "text-[#A0A4AE] hover:bg-white/[0.04] hover:text-[#F2F3F5]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            selected ? "bg-[#D93842]" : "bg-transparent"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span
+                          className={`text-[11px] font-medium truncate ${isHidden ? "opacity-45 line-through" : ""}`}
+                        >
+                          {boneLabel}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {canHide && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              store.toggleJointHidden(joint);
+                            }}
+                            title={isHidden ? `${t.showBone} ${boneLabel}` : `${t.hideBone} ${boneLabel}`}
+                            aria-label={isHidden ? `${t.showBone} ${boneLabel}` : `${t.hideBone} ${boneLabel}`}
+                            className={`p-0.5 rounded hover:bg-white/[0.08] transition-opacity ${
+                              isHidden
+                                ? "opacity-100 text-[#A0A4AE]"
+                                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-[#6E737F] hover:text-[#F2F3F5]"
+                            }`}
+                          >
+                            {isHidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            store.toggleJointHidden(joint);
+                            store.toggleJointLock(joint);
                           }}
-                          title={isHidden ? `${t.showBone} ${boneLabel}` : `${t.hideBone} ${boneLabel}`}
-                          aria-label={isHidden ? `${t.showBone} ${boneLabel}` : `${t.hideBone} ${boneLabel}`}
+                          title={isLocked ? `${t.unlockBone} ${boneLabel}` : `${t.lockBone} ${boneLabel}`}
+                          aria-label={isLocked ? `${t.unlockBone} ${boneLabel}` : `${t.lockBone} ${boneLabel}`}
                           className={`p-0.5 rounded hover:bg-white/[0.08] transition-opacity ${
-                            isHidden
-                              ? "opacity-100 text-[#A0A4AE]"
+                            isLocked
+                              ? "opacity-100 text-[#FF8F96]"
                               : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-[#6E737F] hover:text-[#F2F3F5]"
                           }`}
                         >
-                          {isHidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                          {isLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          store.toggleJointLock(joint);
-                        }}
-                        title={isLocked ? `${t.unlockBone} ${boneLabel}` : `${t.lockBone} ${boneLabel}`}
-                        aria-label={isLocked ? `${t.unlockBone} ${boneLabel}` : `${t.lockBone} ${boneLabel}`}
-                        className={`p-0.5 rounded hover:bg-white/[0.08] transition-opacity ${
-                          isLocked
-                            ? "opacity-100 text-[#FF8F96]"
-                            : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-[#6E737F] hover:text-[#F2F3F5]"
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (joint === "Torso") store.setTorsoControlPart("torso");
+                            store.setSelectedJoint(joint);
+                            if (hasKeyAtCurrent) store.deleteKeyframeAt(joint, store.frame);
+                            else store.keyCurrentPose(false, store.frame, joint);
+                          }}
+                          title={hasKeyAtCurrent ? t.deleteKeyHere : t.insertKeyHere}
+                          className="p-0.5 hover:scale-125 transition-transform"
+                        >
+                          <Diamond
+                            className={`w-2.5 h-2.5 ${
+                              hasKeyAtCurrent
+                                ? "fill-[#E0B454] text-[#E0B454]"
+                                : "text-[#6E737F] hover:text-[#F2F3F5]"
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+
+                    {joint === "Torso" && (
+                      <div
+                        onClick={() => store.setTorsoControlPart("shoulders")}
+                        style={{ height: ROW_HEIGHT }}
+                        title={t.shouldersTrackTitle}
+                        className={`group box-border border-b border-white/[0.06] pl-4 pr-2.5 flex items-center justify-between cursor-pointer transition-colors ${
+                          shouldersSelected
+                            ? "bg-[#222328] text-[#7AE7FF]"
+                            : "bg-[#14171D]/60 text-[#86A7B8] hover:bg-white/[0.04] hover:text-[#7AE7FF]"
                         }`}
                       >
-                        {isLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          store.setSelectedJoint(joint);
-                          if (hasKeyAtCurrent) store.deleteKeyframeAt(joint, store.frame);
-                          else store.keyCurrentPose(false, store.frame, joint);
-                        }}
-                        title={hasKeyAtCurrent ? t.deleteKeyHere : t.insertKeyHere}
-                        className="p-0.5 hover:scale-125 transition-transform"
-                      >
-                        <Diamond
-                          className={`w-2.5 h-2.5 ${
-                            hasKeyAtCurrent
-                              ? "fill-[#E0B454] text-[#E0B454]"
-                              : "text-[#6E737F] hover:text-[#F2F3F5]"
-                          }`}
-                        />
-                      </button>
-                    </div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              shouldersSelected ? "bg-[#38D9FF]" : "bg-[#38D9FF]/35"
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="text-[10.5px] font-medium truncate">{t.shouldersTrackLabel}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            store.setTorsoControlPart("shoulders");
+                            store.keyShouldersAtCurrentFrame();
+                          }}
+                          title={t.keyShouldersTitle}
+                          className="p-0.5 hover:scale-125 transition-transform"
+                        >
+                          <Diamond
+                            className={`w-2.5 h-2.5 ${
+                              shoulderPoseMap.has(store.frame)
+                                ? "fill-[#38D9FF] text-[#38D9FF]"
+                                : "text-[#6E737F] hover:text-[#38D9FF]"
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1022,12 +1074,18 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                   <button
                     key={m}
                     type="button"
-                    disabled={!store.currentKeyframe}
+                    disabled={!store.currentKeyframe || !currentKeyHasBezier}
                     onClick={() =>
-                      store.setKeyframeTangentMode(store.selectedJoint, store.frame, store.curveChannel, m)
+                      store.setKeyframeTangentMode(
+                        store.selectedJoint,
+                        store.frame,
+                        store.curveChannel,
+                        m,
+                        activeAxes.length > 0 ? activeAxes : undefined
+                      )
                     }
                     className={`h-5 rounded text-[9px] font-medium disabled:opacity-35 ${
-                      store.currentKeyframe && activeTangentMode === m
+                      store.currentKeyframe && currentKeyHasBezier && activeTangentMode === m
                         ? "bg-[#2D2F36] text-[#FF8F96]"
                         : "text-[#A0A4AE] hover:text-[#F2F3F5]"
                     }`}
@@ -1133,17 +1191,19 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
               onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => {
                 e.currentTarget.blur();
-                store.setClip({ ...store.clip, loop: !store.clip.loop }, "Toggle Loop");
+                store.toggleClipLoop();
               }}
               title={t.loopLabel}
               aria-label={t.loopLabel}
-              className={`pro-snap w-7 h-7 rounded-full flex items-center justify-center ${
+              aria-pressed={store.clip.loop}
+              className={`pro-snap h-6 px-2.5 rounded-full flex items-center gap-1.5 text-[10.5px] font-medium ${
                 store.clip.loop
-                  ? "bg-[#2D2F36] text-[#F2F3F5]"
-                  : "text-[#6E737F] hover:bg-[#222328] hover:text-[#A0A4AE]"
+                  ? "bg-[#38D9FF]/16 text-[#7AE7FF] border border-[#38D9FF]/40"
+                  : "bg-[#222328]/70 text-[#6E737F] hover:bg-[#222328] hover:text-[#A0A4AE]"
               }`}
             >
-              <Repeat className="w-3.5 h-3.5" strokeWidth={1.8} />
+              <Repeat className="w-3 h-3" strokeWidth={2} />
+              <span>{t.loopShortLabel}</span>
             </button>
 
             <button
@@ -1465,82 +1525,148 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                   })}
                 </div>
 
-                {/* Rows 1..7: Individual R6 Bones */}
+                {/* Rows 1..8: Individual R6 Bones + Shoulders Sub-Lane */}
                 {store.hierarchy.map((joint, rIdx) => {
                   const keys = [...(store.clip.tracks[joint] ?? [])].sort((a, b) => a.frame - b.frame);
-                  const rowSelected = store.selectedJoint === joint;
+                  const rowSelected =
+                    store.selectedJoint === joint && (joint !== "Torso" || store.torsoControlPart === "torso");
+                  const shouldersSelected =
+                    store.selectedJoint === "Torso" && store.torsoControlPart === "shoulders";
                   return (
-                    <div
-                      key={joint}
-                      style={{ height: ROW_HEIGHT }}
-                      onDoubleClick={(e) => {
-                        const f = frameFromClientX(e.clientX);
-                        store.setSelectedJoint(joint);
-                        store.setFrame(f);
-                        store.keyCurrentPose(false, f, joint);
-                      }}
-                      className={`relative box-border border-b border-white/[0.04] ${
-                        rowSelected
-                          ? "bg-[#222328]"
-                          : rIdx % 2 === 1
-                            ? "bg-[#18191C]/35"
-                            : ""
-                      }`}
-                    >
-                      {keys.length > 1 &&
-                        keys.slice(0, -1).map((k, idx) => {
-                          const nextK = keys[idx + 1];
-                          const x0 = LEFT_PAD + k.frame * pxPerFrame;
-                          const w = Math.max(0, (nextK.frame - k.frame) * pxPerFrame);
-                          if (w <= 4) return null;
+                    <div key={joint}>
+                      <div
+                        style={{ height: ROW_HEIGHT }}
+                        onDoubleClick={(e) => {
+                          const f = frameFromClientX(e.clientX);
+                          if (joint === "Torso") store.setTorsoControlPart("torso");
+                          store.setSelectedJoint(joint);
+                          store.setFrame(f);
+                          store.keyCurrentPose(false, f, joint);
+                        }}
+                        className={`relative box-border border-b border-white/[0.04] ${
+                          rowSelected
+                            ? "bg-[#222328]"
+                            : rIdx % 2 === 1
+                              ? "bg-[#18191C]/35"
+                              : ""
+                        }`}
+                      >
+                        {keys.length > 1 &&
+                          keys.slice(0, -1).map((k, idx) => {
+                            const nextK = keys[idx + 1];
+                            const x0 = LEFT_PAD + k.frame * pxPerFrame;
+                            const w = Math.max(0, (nextK.frame - k.frame) * pxPerFrame);
+                            if (w <= 4) return null;
+                            return (
+                              <span
+                                key={`bar-${k.frame}-${nextK.frame}`}
+                                style={{ left: x0, width: w }}
+                                className={`absolute top-1/2 -translate-y-1/2 h-[3px] rounded-full pointer-events-none ${
+                                  rowSelected ? "bg-[#5E2026]" : "bg-[#2D2F36]"
+                                }`}
+                              />
+                            );
+                          })}
+
+                        {keys.map((k) => {
+                          const isSel = store.selectedKeys.some(
+                            (s) => s.joint === joint && s.frame === k.frame
+                          );
+                          const hasCustomPath = k.pathMode && k.pathMode !== "auto";
+                          const bgColor = isSel
+                            ? "#E0B454"
+                            : rowSelected
+                              ? "#FF8F96"
+                              : "#F2F3F5";
                           return (
-                            <span
-                              key={`bar-${k.frame}-${nextK.frame}`}
-                              style={{ left: x0, width: w }}
-                              className={`absolute top-1/2 -translate-y-1/2 h-[3px] rounded-full pointer-events-none ${
-                                rowSelected ? "bg-[#5E2026]" : "bg-[#2D2F36]"
-                              }`}
-                            />
+                            <button
+                              key={k.frame}
+                              type="button"
+                              onPointerDown={(e) => startDragKeyframe(e, { joint, frame: k.frame })}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                store.deleteKeyframeAt(joint, k.frame);
+                              }}
+                              title={`${formatJointLabel(joint, store.locale)} @ f${k.frame} · ${k.easing} ${k.direction}`}
+                              style={{ left: LEFT_PAD + k.frame * pxPerFrame }}
+                              className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 p-1 cursor-ew-resize group z-[2]"
+                            >
+                              <span
+                                style={{
+                                  backgroundColor: bgColor,
+                                  boxShadow: isSel
+                                    ? "0 0 0 2px rgba(224,180,84,0.38)"
+                                    : hasCustomPath
+                                      ? "0 0 0 1.5px rgba(217,56,66,0.75)"
+                                      : undefined,
+                                }}
+                                className="block w-2 h-2 rotate-45 rounded-[1px] group-hover:scale-125 transition-transform"
+                              />
+                            </button>
                           );
                         })}
+                      </div>
 
-                      {keys.map((k) => {
-                        const isSel = store.selectedKeys.some(
-                          (s) => s.joint === joint && s.frame === k.frame
-                        );
-                        const hasCustomPath = k.pathMode && k.pathMode !== "auto";
-                        const bgColor = isSel
-                          ? "#E0B454"
-                          : rowSelected
-                            ? "#FF8F96"
-                            : "#F2F3F5";
-                        return (
-                          <button
-                            key={k.frame}
-                            type="button"
-                            onPointerDown={(e) => startDragKeyframe(e, { joint, frame: k.frame })}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              store.deleteKeyframeAt(joint, k.frame);
-                            }}
-                            title={`${formatJointLabel(joint, store.locale)} @ f${k.frame} · ${k.easing} ${k.direction}`}
-                            style={{ left: LEFT_PAD + k.frame * pxPerFrame }}
-                            className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 p-1 cursor-ew-resize group z-[2]"
-                          >
+                      {joint === "Torso" && (
+                        <div
+                          style={{ height: ROW_HEIGHT }}
+                          onDoubleClick={(e) => {
+                            const f = frameFromClientX(e.clientX);
+                            store.setTorsoControlPart("shoulders");
+                            store.setFrame(f);
+                            store.keyShouldersAtCurrentFrame(f);
+                          }}
+                          className={`relative box-border border-b border-white/[0.06] ${
+                            shouldersSelected ? "bg-[#222328]" : "bg-[#14171D]/60"
+                          }`}
+                        >
+                          {shoulderFrames.length > 1 && (
                             <span
                               style={{
-                                backgroundColor: bgColor,
-                                boxShadow: isSel
-                                  ? "0 0 0 2px rgba(224,180,84,0.38)"
-                                  : hasCustomPath
-                                    ? "0 0 0 1.5px rgba(217,56,66,0.75)"
-                                    : undefined,
+                                left: LEFT_PAD + shoulderFrames[0] * pxPerFrame,
+                                width: Math.max(
+                                  0,
+                                  (shoulderFrames[shoulderFrames.length - 1] - shoulderFrames[0]) * pxPerFrame
+                                ),
                               }}
-                              className="block w-2 h-2 rotate-45 rounded-[1px] group-hover:scale-125 transition-transform"
+                              className={`absolute top-1/2 -translate-y-1/2 h-[3px] rounded-full pointer-events-none ${
+                                shouldersSelected ? "bg-[#38D9FF]/45" : "bg-[#38D9FF]/22"
+                              }`}
                             />
-                          </button>
-                        );
-                      })}
+                          )}
+                          {shoulderFrames.map((f) => {
+                            const groupRefs = shoulderPoseMap.get(f) ?? [];
+                            const allSel =
+                              groupRefs.length > 0 &&
+                              groupRefs.every((r) =>
+                                store.selectedKeys.some((s) => s.joint === r.joint && s.frame === r.frame)
+                              );
+                            return (
+                              <button
+                                key={`sh-${f}`}
+                                type="button"
+                                onPointerDown={(e) => {
+                                  store.setTorsoControlPart("shoulders");
+                                  startDragMasterPose(e, f, groupRefs);
+                                }}
+                                title={`${t.shouldersTrackLabel} @ f${f}`}
+                                style={{ left: LEFT_PAD + f * pxPerFrame }}
+                                className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 p-1 cursor-ew-resize group z-[2]"
+                              >
+                                <span
+                                  style={{
+                                    backgroundColor: allSel ? "#E0B454" : "#38D9FF",
+                                    boxShadow: allSel
+                                      ? "0 0 0 2px rgba(224,180,84,0.4)"
+                                      : "0 0 0 1px rgba(56,217,255,0.28)",
+                                  }}
+                                  className="block w-2 h-2 rotate-45 rounded-[1px] group-hover:scale-125 transition-transform"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1627,44 +1753,53 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                 {selectedTrackKeys.map((k, kIdx) => {
                   const vec = store.curveChannel === "rot" ? k.rotDeg : k.pos ?? [0, 0, 0];
                   const kx = LEFT_PAD + k.frame * pxPerFrame;
-                  const showHandles =
-                    k.easing === "Bezier" || Boolean(k.rotTangents || k.posTangents);
+                  const vis = getTrackBezierHandleVisibility(
+                    selectedTrackKeys,
+                    kIdx,
+                    store.clip.loop,
+                    duration
+                  );
 
                   return [0, 1, 2].map((axis) => {
                     if (!axisMask[axis]) return null;
                     const ax = axis as 0 | 1 | 2;
                     const ky = curveData.valToY(ax, vec[ax]);
-                    const handles = resolveKeyframeTangentHandles(
-                      selectedTrackKeys,
-                      kIdx,
-                      store.curveChannel,
-                      ax,
-                      store.clip.loop,
-                      duration
-                    );
-                    const inHx = LEFT_PAD + (k.frame + handles.inHandle.dt) * pxPerFrame;
-                    const inHy = curveData.valToY(ax, vec[ax] + handles.inHandle.dv);
-                    const outHx = LEFT_PAD + (k.frame + handles.outHandle.dt) * pxPerFrame;
-                    const outHy = curveData.valToY(ax, vec[ax] + handles.outHandle.dv);
+                    const inHandle = vis.showIn
+                      ? resolveSegmentBezierControls(
+                          selectedTrackKeys,
+                          vis.prevIdx,
+                          kIdx,
+                          store.curveChannel,
+                          ax,
+                          store.clip.loop,
+                          duration
+                        ).inHandle
+                      : null;
+                    const outHandle = vis.showOut
+                      ? resolveSegmentBezierControls(
+                          selectedTrackKeys,
+                          kIdx,
+                          vis.nextIdx,
+                          store.curveChannel,
+                          ax,
+                          store.clip.loop,
+                          duration
+                        ).outHandle
+                      : null;
+                    const inHx = inHandle ? LEFT_PAD + (k.frame + inHandle.dt) * pxPerFrame : kx;
+                    const inHy = inHandle ? curveData.valToY(ax, vec[ax] + inHandle.dv) : ky;
+                    const outHx = outHandle ? LEFT_PAD + (k.frame + outHandle.dt) * pxPerFrame : kx;
+                    const outHy = outHandle ? curveData.valToY(ax, vec[ax] + outHandle.dv) : ky;
 
                     return (
                       <g key={`${k.frame}-${ax}`}>
-                        {showHandles && (
+                        {vis.showIn && inHandle && (
                           <>
                             <line
                               x1={kx}
                               y1={ky}
                               x2={inHx}
                               y2={inHy}
-                              stroke={AXIS_COLORS[ax]}
-                              strokeOpacity={0.55}
-                              strokeDasharray="2 2"
-                            />
-                            <line
-                              x1={kx}
-                              y1={ky}
-                              x2={outHx}
-                              y2={outHy}
                               stroke={AXIS_COLORS[ax]}
                               strokeOpacity={0.55}
                               strokeDasharray="2 2"
@@ -1688,10 +1823,23 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                                   side: "in",
                                   startX: e.clientX,
                                   startY: e.clientY,
-                                  startHandle: { ...handles.inHandle },
+                                  startHandle: { ...inHandle },
                                   yScale: curveData.yScales[ax],
                                 };
                               }}
+                            />
+                          </>
+                        )}
+                        {vis.showOut && outHandle && (
+                          <>
+                            <line
+                              x1={kx}
+                              y1={ky}
+                              x2={outHx}
+                              y2={outHy}
+                              stroke={AXIS_COLORS[ax]}
+                              strokeOpacity={0.55}
+                              strokeDasharray="2 2"
                             />
                             <circle
                               cx={outHx}
@@ -1712,7 +1860,7 @@ export function TimelinePanel({ store }: { store: StudioStore }) {
                                   side: "out",
                                   startX: e.clientX,
                                   startY: e.clientY,
-                                  startHandle: { ...handles.outHandle },
+                                  startHandle: { ...outHandle },
                                   yScale: curveData.yScales[ax],
                                 };
                               }}

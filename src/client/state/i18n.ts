@@ -26,6 +26,9 @@ export interface StudioStrings {
   langEs: string;
   langEn: string;
   grid3DLabel: string;
+  bonesOverlayLabel: string;
+  bonesTitle: string;
+  xrayRigLabel: string;
   exportLabel: string;
   exportLuau: string;
   exportRbxmx: string;
@@ -114,6 +117,24 @@ export interface StudioStrings {
   headLookAtLabel: string;
   headLookAtTitle: string;
   applyLookAtClip: string;
+  headModeFree: string;
+  headModeHorizon: string;
+  headModeTarget: string;
+  stabilizeHeadClipBtn: string;
+  recenterLookAtBtn: string;
+  autoShoulderLabel: string;
+  autoShoulderTitle: string;
+  coupleShouldersClipBtn: string;
+  shouldersTrackLabel: string;
+  shouldersTrackTitle: string;
+  keyShouldersTitle: string;
+  tempoLabel: string;
+  tempoSlower: string;
+  tempoFaster: string;
+  loopShortLabel: string;
+  shiftDurHint: string;
+  armLagLabel: string;
+  armLagTitle: string;
   pinHandLabel: string;
   pinHandTitle: string;
   counterBalanceLabel: string;
@@ -283,6 +304,9 @@ export interface StudioStrings {
   nowBarArm: string;
   nowBarLeg: string;
   nowBarHead: string;
+  nowBarHeadHorizon: string;
+  nowBarHeadTarget: string;
+  nowBarHeadFree: string;
   nowBarRoot: string;
   nowBarLookAt: string;
   shortcutCatTransform: string;
@@ -313,6 +337,9 @@ const ES: StudioStrings = {
   langEs: "Español",
   langEn: "English",
   grid3DLabel: "Grilla 3D",
+  bonesOverlayLabel: "Huesos 3D",
+  bonesTitle: "Huesos 3D del Rig (B)",
+  xrayRigLabel: "Rig X-Ray",
   exportLabel: "Exportar",
   exportLuau: "Módulo Luau de Poses",
   exportRbxmx: "Roblox Studio XML",
@@ -398,6 +425,24 @@ const ES: StudioStrings = {
   headLookAtLabel: "Mirada Fija",
   headLookAtTitle: "Clava la vista de la cabeza en un punto 3D arrastrable",
   applyLookAtClip: "Aplicar al Clip",
+  headModeFree: "Libre",
+  headModeHorizon: "Horizonte",
+  headModeTarget: "Objetivo",
+  stabilizeHeadClipBtn: "Estabilizar Cabeza en Clip",
+  recenterLookAtBtn: "Centrar",
+  autoShoulderLabel: "Auto-Hombro",
+  autoShoulderTitle: "Acompaña cada giro de brazo con la clavícula y suave seguimiento de pecho",
+  coupleShouldersClipBtn: "Acoplar Hombros al Clip",
+  shouldersTrackLabel: "Hombros",
+  shouldersTrackTitle: "Pista de Hombros (Torso + clavículas): clic para editar hombros suaves",
+  keyShouldersTitle: "Guardar clave de Hombros (Torso + Brazos) aquí",
+  tempoLabel: "Ritmo del Clip",
+  tempoSlower: "-20% Lento",
+  tempoFaster: "+20% Rápido",
+  loopShortLabel: "Bucle",
+  shiftDurHint: "Shift+Arrastrar escala claves al nuevo tiempo",
+  armLagLabel: "Retraso de Brazo",
+  armLagTitle: "Desfasá el brazo 1 o 2 fotogramas detrás del hombro y torso para un movimiento más orgánico (mantiene el hombro adelantado)",
   pinHandLabel: "Fijar Mano",
   pinHandTitle: "Mantiene esta mano clavada en el espacio al mover Torso u Hombros",
   counterBalanceLabel: "Contra-Balanceo",
@@ -563,6 +608,9 @@ const ES: StudioStrings = {
   nowBarArm: "Brazo · Rotá en hombro · Fijar Mano clava en 3D · W offset libre",
   nowBarLeg: "Pierna · Rotá en cadera · Contra-Balanceo acompaña brazos",
   nowBarHead: "Cabeza · Rotá cuello · Mirada Fija clava ojos a un punto 3D",
+  nowBarHeadHorizon: "Cabeza · Horizonte activo · Mantiene la vista estable al girar",
+  nowBarHeadTarget: "Cabeza · Objetivo activo · Arrastrá la mira cian en el 3D",
+  nowBarHeadFree: "Cabeza · Modo Libre · Rotá cuello o activá Horizonte / Objetivo",
   nowBarRoot: "Raíz (HRP) · Desplaza el personaje entero en la arena",
   nowBarLookAt: "Punto de Mirada · Arrastrá la cruz cian para apuntar los ojos",
   shortcutCatTransform: "Transformación",
@@ -593,6 +641,9 @@ const EN: StudioStrings = {
   langEs: "Español",
   langEn: "English",
   grid3DLabel: "3D Grid",
+  bonesOverlayLabel: "3D Rig Bones",
+  bonesTitle: "3D Rig Bones (B)",
+  xrayRigLabel: "Rig X-Ray",
   exportLabel: "Export",
   exportLuau: "Luau Pose Module",
   exportRbxmx: "Roblox Studio XML",
@@ -678,6 +729,24 @@ const EN: StudioStrings = {
   headLookAtLabel: "Look-At",
   headLookAtTitle: "Lock Head gaze onto a draggable 3D world target",
   applyLookAtClip: "Apply to Clip",
+  headModeFree: "Free",
+  headModeHorizon: "Horizon",
+  headModeTarget: "Target",
+  stabilizeHeadClipBtn: "Stabilize Head in Clip",
+  recenterLookAtBtn: "Center",
+  autoShoulderLabel: "Auto-Shoulder",
+  autoShoulderTitle: "Couples arm swings with natural clavicle push/pull and subtle chest twist",
+  coupleShouldersClipBtn: "Couple Shoulders to Clip",
+  shouldersTrackLabel: "Shoulders",
+  shouldersTrackTitle: "Shoulders track (Torso + clavicles): click to pose upper chest smoothly",
+  keyShouldersTitle: "Save Shoulders keyframe (Torso + Arms) here",
+  tempoLabel: "Clip Tempo",
+  tempoSlower: "-20% Slower",
+  tempoFaster: "+20% Faster",
+  loopShortLabel: "Loop",
+  shiftDurHint: "Shift+Drag scales all keyframes proportionally",
+  armLagLabel: "Arm Follow Lag",
+  armLagTitle: "Delay arm swing 1 or 2 frames behind shoulder & torso lead for organic follow-through",
   pinHandLabel: "Pin Hand",
   pinHandTitle: "Anchors this hand in world space while moving Torso or Shoulders",
   counterBalanceLabel: "Counter-Swing",
@@ -843,6 +912,9 @@ const EN: StudioStrings = {
   nowBarArm: "Arm · Rotate shoulder · Pin Hand locks in 3D · W free offset",
   nowBarLeg: "Leg · Rotate hip · Counter-Swing moves opposite arm",
   nowBarHead: "Head · Rotate neck · Look-At locks gaze onto 3D target",
+  nowBarHeadHorizon: "Head · Horizon Lock ON · Keeps gaze steady during twists",
+  nowBarHeadTarget: "Head · Target Lock ON · Drag the cyan reticle in 3D",
+  nowBarHeadFree: "Head · Free mode · Rotate neck or enable Horizon / Target",
   nowBarRoot: "Root (HRP) · Translates full character across the stage",
   nowBarLookAt: "Look-At Target · Drag cyan crosshair to aim character gaze",
   shortcutCatTransform: "Transform",

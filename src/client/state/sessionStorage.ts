@@ -11,6 +11,8 @@ export interface StageOverlays {
   ghosts: boolean;
   grid: boolean;
   com: boolean;
+  bones: boolean;
+  xrayRig: boolean;
 }
 
 export interface CameraSnapshot {
@@ -45,6 +47,7 @@ export interface StudioSessionSnapshot {
   hipPivot: boolean;
   isolateArms: boolean;
   counterBalance: boolean;
+  autoShoulder: boolean;
   showInspector: boolean;
   showTimeline: boolean;
   timelineMode: "dope" | "curve";
@@ -65,6 +68,8 @@ export const DEFAULT_STAGE_OVERLAYS: StageOverlays = {
   ghosts: false,
   grid: true,
   com: true,
+  bones: false,
+  xrayRig: false,
 };
 
 export const DEFAULT_STUDIO_SESSION: StudioSessionSnapshot = {
@@ -84,6 +89,7 @@ export const DEFAULT_STUDIO_SESSION: StudioSessionSnapshot = {
   hipPivot: true,
   isolateArms: false,
   counterBalance: false,
+  autoShoulder: true,
   showInspector: true,
   showTimeline: true,
   timelineMode: "dope",
@@ -153,6 +159,8 @@ export function loadStudioSession(): StudioSessionSnapshot {
         ghosts: parsed.overlays?.ghosts ?? DEFAULT_STAGE_OVERLAYS.ghosts,
         grid: parsed.overlays?.grid ?? DEFAULT_STAGE_OVERLAYS.grid,
         com: parsed.overlays?.com ?? DEFAULT_STAGE_OVERLAYS.com,
+        bones: parsed.overlays?.bones ?? DEFAULT_STAGE_OVERLAYS.bones,
+        xrayRig: parsed.overlays?.xrayRig ?? DEFAULT_STAGE_OVERLAYS.xrayRig,
       },
       frameByClip: { ...(parsed.frameByClip ?? {}) },
       compareVersionByClip: { ...(parsed.compareVersionByClip ?? {}) },

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   createClipBranch,
@@ -16,6 +19,9 @@ import {
 import type { RigClip } from "../shared/types.js";
 
 test("Clip versioning supports manual checkpoints, non-destructive restore backups, and take branches", () => {
+  const prevDir = process.env.ANIM_STUDIO_PROJECTS_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "anim-studio-ver-"));
+  process.env.ANIM_STUDIO_PROJECTS_DIR = tmpDir;
   const tmpName = "__ver_test_tmp";
   deleteClip(tmpName);
 
@@ -97,5 +103,8 @@ test("Clip versioning supports manual checkpoints, non-destructive restore backu
     assert.equal(overview.activeBranch, "main");
   } finally {
     deleteClip(tmpName);
+    if (prevDir === undefined) delete process.env.ANIM_STUDIO_PROJECTS_DIR;
+    else process.env.ANIM_STUDIO_PROJECTS_DIR = prevDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

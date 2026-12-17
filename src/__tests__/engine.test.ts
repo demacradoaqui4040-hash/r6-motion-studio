@@ -77,7 +77,7 @@ test("Mirror L <-> R swaps shoulder/hip rotations and flips yaw/roll", () => {
 
 test("Starter clips pass kinematic sanity & compile to valid Luau, rbxanim, and rbxmx", () => {
   for (const name of ["jab-right", "baki-torso-slip"]) {
-    const clip = readClip(name);
+    const clip = readClip(name, "sumo-combat");
     assert.ok(clip, `Starter clip ${name} must exist`);
     const report = analyzeClipTelemetry(clip!, 1);
     const digest = formatTelemetryForAI(report, 10);

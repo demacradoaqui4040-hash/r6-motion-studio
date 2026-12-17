@@ -40,10 +40,15 @@ export interface BezierHandle2D {
   dv: number;
 }
 
+export type BezierHandleTuple = [BezierHandle2D | null, BezierHandle2D | null, BezierHandle2D | null];
+export type AxisTangentModes = [TangentMode | null, TangentMode | null, TangentMode | null];
+
 export interface ChannelTangents {
   mode: TangentMode;
-  in?: [BezierHandle2D, BezierHandle2D, BezierHandle2D];
-  out?: [BezierHandle2D, BezierHandle2D, BezierHandle2D];
+  /** Optional per-axis tangent mode overrides so editing one axis never freezes untouched sibling axes */
+  axisModes?: AxisTangentModes;
+  in?: BezierHandleTuple;
+  out?: BezierHandleTuple;
 }
 
 export interface Keyframe {

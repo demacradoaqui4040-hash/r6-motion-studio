@@ -185,9 +185,14 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
   // R6 limbs only expose Offset XYZ when Torso/HRP, in Translate mode, or already non-zero
   const isArm = joint === "Left Arm" || joint === "Right Arm";
   const isLeg = joint === "Left Leg" || joint === "Right Leg";
-  const isArmOrHead = isArm || joint === "Head";
+  const isHead = joint === "Head";
   const isShouldersMode = joint === "Torso" && store.torsoControlPart === "shoulders";
   const anyDetachedSockets = hasDetachedLimbSockets(store.currentPose);
+  const headMode: "free" | "horizon" | "target" = store.headLookAtEnabled
+    ? "target"
+    : store.stabilizeHead
+      ? "horizon"
+      : "free";
   const showOffset =
     joint === "HumanoidRootPart" ||
     joint === "Torso" ||
@@ -398,7 +403,7 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <h2 className="text-[11px] font-medium text-[#F2F3F5]">{t.smartRigLabel}</h2>
-                  {isArmOrHead && (
+                  {(isArm || isHead) && (
                     <button
                       type="button"
                       onClick={() => setShowTorsoRigOnLimb((v) => !v)}
@@ -426,28 +431,79 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                 </button>
               </div>
 
-              {isArmOrHead && !showTorsoRigOnLimb ? (
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex items-center gap-1">
-                    {isArm && (
+              {isHead && !showTorsoRigOnLimb ? (
+                <div className="space-y-2">
+                  <div
+                    role="group"
+                    aria-label={t.autoHeadLabel}
+                    className="h-7 bg-[#111214] p-[2px] rounded-[8px] grid grid-cols-3 gap-0.5"
+                  >
+                    {(
+                      [
+                        ["free", t.headModeFree],
+                        ["horizon", t.headModeHorizon],
+                        ["target", t.headModeTarget],
+                      ] as const
+                    ).map(([mId, mLabel]) => (
                       <button
+                        key={mId}
                         type="button"
-                        onClick={() =>
-                          joint === "Left Arm"
-                            ? store.setPinLeftHand((v) => !v)
-                            : store.setPinRightHand((v) => !v)
-                        }
-                        title={t.pinHandTitle}
-                        className={`pro-snap h-6 px-2 rounded-[6px] text-[10px] font-medium flex items-center gap-1 ${
-                          (joint === "Left Arm" ? store.pinLeftHand : store.pinRightHand)
-                            ? "bg-[#52C168]/18 text-[#52C168] border border-[#52C168]/40"
-                            : "bg-[#222328] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                        onClick={() => {
+                          if (mId === "free") {
+                            store.setStabilizeHead(false);
+                            store.setHeadLookAtEnabled(false);
+                          } else if (mId === "horizon") {
+                            store.setStabilizeHead(true);
+                            store.setHeadLookAtEnabled(false);
+                          } else {
+                            store.setHeadLookAtEnabled(true);
+                          }
+                        }}
+                        className={`pro-snap rounded-[6px] text-[10.5px] font-medium ${
+                          headMode === mId
+                            ? mId === "target"
+                              ? "bg-[#2D2F36] text-[#38D9FF]"
+                              : "bg-[#2D2F36] text-[#F2F3F5]"
+                            : "text-[#6E737F] hover:text-[#A0A4AE]"
                         }`}
                       >
-                        <Pin className="w-2.5 h-2.5" />
-                        <span>{t.pinHandLabel}</span>
+                        {mLabel}
                       </button>
-                    )}
+                    ))}
+                  </div>
+
+                  {headMode === "horizon" && (
+                    <button
+                      type="button"
+                      onClick={store.stabilizeHeadInClip}
+                      className="pro-snap w-full h-7 px-2.5 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] border border-white/[0.08] text-[11px] font-medium text-[#F2F3F5] flex items-center justify-center gap-1.5"
+                    >
+                      <Sparkles className="w-3 h-3 text-[#52C168]" />
+                      <span>{t.stabilizeHeadClipBtn}</span>
+                    </button>
+                  )}
+
+                  {headMode === "target" && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={store.applyHeadLookAtAcrossClip}
+                        className="pro-snap flex-1 h-7 px-2 rounded-[6px] bg-[#38D9FF]/14 hover:bg-[#38D9FF]/22 border border-[#38D9FF]/30 text-[10.5px] font-medium text-[#7AE7FF] flex items-center justify-center gap-1.5"
+                      >
+                        <Crosshair className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{t.applyLookAtClip}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={store.resetHeadLookAtTarget}
+                        className="pro-snap h-7 px-2.5 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10.5px] text-[#A0A4AE] hover:text-[#F2F3F5] shrink-0"
+                      >
+                        {t.recenterLookAtBtn}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-1.5">
                     <button
                       type="button"
                       onClick={() => store.setSelectedJoint("Torso")}
@@ -455,28 +511,127 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                     >
                       {t.editTorsoBtn}
                     </button>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {!showOffset && anyDetachedSockets && (
+                    <div className="flex items-center gap-1">
+                      {!showOffset && anyDetachedSockets && (
+                        <button
+                          type="button"
+                          onClick={store.reattachSocketsAtCurrentFrame}
+                          title={t.reattachSocketsTitle}
+                          className="pro-snap h-6 px-2 rounded-[6px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[10px] font-medium text-[#E0B454] flex items-center gap-1"
+                        >
+                          <Link2 className="w-3 h-3" />
+                          <span>{t.reattachSocketsLabel}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={store.reattachSocketsAtCurrentFrame}
-                        title={t.reattachSocketsTitle}
-                        className="pro-snap h-6 px-2 rounded-[6px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[10px] font-medium text-[#E0B454] flex items-center gap-1"
+                        onClick={store.centerAndPlantFeetAtCurrentFrame}
+                        title={t.plantCenterTitle}
+                        className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center gap-1"
                       >
-                        <Link2 className="w-3 h-3" />
-                        <span>{t.reattachSocketsLabel}</span>
+                        <ArrowDownToLine className="w-3 h-3" />
+                        <span>{t.plantCenterFeet}</span>
                       </button>
-                    )}
+                    </div>
+                  </div>
+                </div>
+              ) : isArm && !showTorsoRigOnLimb ? (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      onClick={store.centerAndPlantFeetAtCurrentFrame}
-                      title={t.plantCenterTitle}
-                      className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center gap-1"
+                      onClick={() => store.setAutoShoulder((v) => !v)}
+                      title={t.autoShoulderTitle}
+                      className={`pro-snap h-7 px-2 rounded-[6px] text-[10.5px] font-medium flex items-center justify-center gap-1 ${
+                        store.autoShoulder
+                          ? "bg-[#2D2F36] text-[#38D9FF] border border-[#38D9FF]/40"
+                          : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
+                      }`}
                     >
-                      <ArrowDownToLine className="w-3 h-3" />
-                      <span>{t.plantCenterFeet}</span>
+                      <Sparkles className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{t.autoShoulderLabel}</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        joint === "Left Arm"
+                          ? store.setPinLeftHand((v) => !v)
+                          : store.setPinRightHand((v) => !v)
+                      }
+                      title={t.pinHandTitle}
+                      className={`pro-snap h-7 px-2 rounded-[6px] text-[10.5px] font-medium flex items-center justify-center gap-1 ${
+                        (joint === "Left Arm" ? store.pinLeftHand : store.pinRightHand)
+                          ? "bg-[#52C168]/18 text-[#52C168] border border-[#52C168]/40"
+                          : "bg-[#111214] text-[#A0A4AE] hover:text-[#F2F3F5]"
+                      }`}
+                    >
+                      <Pin className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate">{t.pinHandLabel}</span>
+                    </button>
+                  </div>
+
+                  {store.autoShoulder && (
+                    <button
+                      type="button"
+                      onClick={store.applyAutoShouldersInClip}
+                      className="pro-snap w-full h-7 px-2.5 rounded-[6px] bg-[#38D9FF]/14 hover:bg-[#38D9FF]/22 border border-[#38D9FF]/30 text-[10.5px] font-medium text-[#7AE7FF] flex items-center justify-center gap-1.5"
+                    >
+                      <Sparkles className="w-3 h-3 shrink-0" />
+                      <span>{t.coupleShouldersClipBtn}</span>
+                    </button>
+                  )}
+
+                  <div className="flex items-center justify-between gap-1.5" title={t.armLagTitle}>
+                    <span className="text-[10px] font-medium text-[#A1A7B5] truncate">{t.armLagLabel}</span>
+                    <div className="flex items-center gap-1">
+                      {([-1, 1, 2] as const).map((lag) => (
+                        <button
+                          key={lag}
+                          type="button"
+                          onClick={() => store.delayArmsFollow(lag)}
+                          title={t.armLagTitle}
+                          className={`pro-snap h-6 px-2 rounded-[5px] border text-[10px] font-mono font-medium transition-colors ${
+                            lag > 0
+                              ? "bg-[#38D9FF]/12 hover:bg-[#38D9FF]/22 border-[#38D9FF]/30 text-[#7AE7FF]"
+                              : "bg-[#222328] hover:bg-[#2D2F36] border-white/10 text-[#C8CDD8]"
+                          }`}
+                        >
+                          {lag > 0 ? `+${lag}f` : `${lag}f`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => store.setSelectedJoint("Torso")}
+                      className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5] whitespace-nowrap"
+                    >
+                      {t.editTorsoBtn}
+                    </button>
+                    <div className="flex items-center gap-1">
+                      {!showOffset && anyDetachedSockets && (
+                        <button
+                          type="button"
+                          onClick={store.reattachSocketsAtCurrentFrame}
+                          title={t.reattachSocketsTitle}
+                          className="pro-snap h-6 px-2 rounded-[6px] bg-[#E0B454]/15 hover:bg-[#E0B454]/25 text-[10px] font-medium text-[#E0B454] flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Link2 className="w-3 h-3" />
+                          <span>{t.reattachSocketsLabel}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={store.centerAndPlantFeetAtCurrentFrame}
+                        title={t.plantCenterTitle}
+                        className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5] flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <ArrowDownToLine className="w-3 h-3" />
+                        <span>{t.plantCenterFeet}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : isLeg && !showTorsoRigOnLimb ? (
@@ -569,11 +724,10 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                   <div className="grid grid-cols-3 gap-1">
                     <button
                       type="button"
-                      disabled={!store.floorLock}
                       onClick={() => store.setHeadLookAtEnabled((v) => !v)}
                       title={t.headLookAtTitle}
-                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
-                        store.headLookAtEnabled && store.floorLock
+                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 ${
+                        store.headLookAtEnabled
                           ? "bg-[#2D2F36] text-[#38D9FF] border border-[#38D9FF]/40"
                           : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
                       }`}
@@ -596,11 +750,17 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                     </button>
                     <button
                       type="button"
-                      disabled={!store.floorLock}
-                      onClick={() => store.setStabilizeHead((v) => !v)}
+                      onClick={() => {
+                        if (store.headLookAtEnabled) {
+                          store.setHeadLookAtEnabled(false);
+                          store.setStabilizeHead(true);
+                        } else {
+                          store.setStabilizeHead((v) => !v);
+                        }
+                      }}
                       title={t.autoHeadTitle}
-                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 disabled:opacity-35 ${
-                        store.stabilizeHead && store.floorLock
+                      className={`pro-snap h-7 px-1.5 rounded-[6px] text-[10px] font-medium flex items-center justify-center gap-1 ${
+                        store.stabilizeHead && !store.headLookAtEnabled
                           ? "bg-[#2D2F36] text-[#F2F3F5] border border-white/[0.12]"
                           : "bg-[#111214] text-[#6E737F] hover:text-[#A0A4AE]"
                       }`}
@@ -609,16 +769,34 @@ export function InspectorPanel({ store }: { store: StudioStore }) {
                     </button>
                   </div>
 
-                  {store.headLookAtEnabled && store.floorLock && (
+                  {store.headLookAtEnabled ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={store.applyHeadLookAtAcrossClip}
+                        className="pro-snap flex-1 h-6 px-2 rounded-[6px] bg-[#38D9FF]/14 hover:bg-[#38D9FF]/22 border border-[#38D9FF]/30 text-[10px] font-medium text-[#7AE7FF] flex items-center justify-center gap-1.5"
+                      >
+                        <Crosshair className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{t.applyLookAtClip}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={store.resetHeadLookAtTarget}
+                        className="pro-snap h-6 px-2 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] text-[10px] text-[#A0A4AE] hover:text-[#F2F3F5] shrink-0"
+                      >
+                        {t.recenterLookAtBtn}
+                      </button>
+                    </div>
+                  ) : store.stabilizeHead ? (
                     <button
                       type="button"
-                      onClick={store.applyHeadLookAtAcrossClip}
-                      className="pro-snap w-full h-6 px-2.5 rounded-[6px] bg-[#38D9FF]/14 hover:bg-[#38D9FF]/22 border border-[#38D9FF]/30 text-[10px] font-medium text-[#7AE7FF] flex items-center justify-center gap-1.5"
+                      onClick={store.stabilizeHeadInClip}
+                      className="pro-snap w-full h-6 px-2.5 rounded-[6px] bg-[#222328] hover:bg-[#2D2F36] border border-white/[0.08] text-[10px] font-medium text-[#F2F3F5] flex items-center justify-center gap-1.5"
                     >
-                      <Crosshair className="w-3 h-3" />
-                      <span>{t.applyLookAtClip}</span>
+                      <Sparkles className="w-3 h-3 text-[#52C168]" />
+                      <span>{t.stabilizeHeadClipBtn}</span>
                     </button>
-                  )}
+                  ) : null}
 
                   {/* Primary Action Row + Collapsible Level 2 Fine Controls */}
                   <div className="flex items-center gap-1.5">

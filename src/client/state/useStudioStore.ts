@@ -1,9 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { exportClipToLuau, exportClipToRbxmx, upsertClipPose } from "../../shared/exporters.js";
 import {
+  cloneKeyframe,
+  deleteTrackKeyframes,
+  duplicateTrackKeyframes,
+  moveTrackKeyframes,
+  mutateJointKeyframe,
+  pasteTrackKeyframes,
+  reconcileClipTopologyChange,
+  resizeClipDuration,
+  setClipLoop,
+  setTrackKeyframeTangentHandle,
+  setTrackKeyframeTangentMode,
+  updateTrackCurveKeyValue,
+} from "../../shared/keyframeOps.js";
+import {
   type FloorConstraintAnchors,
   type MirrorScope,
   type PolishPreset,
+  applyAutoShouldersToClip,
   applyHeadLookAtToClip,
   applyOverlapStagger,
   centerAndPlantFeet,
@@ -11,21 +26,26 @@ import {
   completeMirrorCycleLR,
   computeBreakdownPose,
   createRestPose,
+  delayArmsBehindShoulders,
   evaluateClipPose,
   evaluateFK,
+  getNeckEyeOrigin,
   mirrorClipLR,
   mirrorPoseLR,
   polishAnimeClip,
   reattachLimbSockets,
-  resolveKeyframeTangentHandles,
+  scaleClipDuration,
   sculptClipTrajectory,
   simplifyTrackToBezier,
   solveHeadLookAt,
   solveInteractiveFloorConstraint,
   solvePlantFeet,
   solveShoulderTwist,
+  solveSmartHeadStabilize,
+  stabilizeHeadAcrossClip,
   unwrapEulerNear,
 } from "../../shared/kinematics.js";
+import { round3 } from "../../shared/math3d.js";
 import { advancePlaybackFrame, resolvePlayStartFrame } from "../../shared/playback.js";
 import { R6_HIERARCHY_ORDER } from "../../shared/rigSchema.js";
 import type {
@@ -135,9 +155,10 @@ export function useStudioStore() {
   const [hipPivot, setHipPivotState] = useState<boolean>(initialSession.hipPivot);
   const [isolateArms, setIsolateArmsState] = useState<boolean>(initialSession.isolateArms);
   const [counterBalance, setCounterBalanceState] = useState<boolean>(initialSession.counterBalance);
+  const [autoShoulder, setAutoShoulderState] = useState<boolean>(initialSession.autoShoulder);
   const [torsoControlPart, setTorsoControlPartState] = useState<"torso" | "shoulders">("torso");
   const [headLookAtEnabled, setHeadLookAtEnabledState] = useState<boolean>(false);
-  const [headLookAtTarget, setHeadLookAtTargetState] = useState<Vec3>([0, 4.4, -10]);
+  const [headLookAtTarget, setHeadLookAtTargetState] = useState<Vec3>([0, 4.4, -4.5]);
   const [pinLeftHand, setPinLeftHandState] = useState<boolean>(false);
   const [pinRightHand, setPinRightHandState] = useState<boolean>(false);
   const [locale, setLocaleState] = useState<StudioLocale>(initialSession.locale);
@@ -199,6 +220,7 @@ export function useStudioStore() {
   const hipPivotRef = useRef<boolean>(hipPivot);
   const isolateArmsRef = useRef<boolean>(isolateArms);
   const counterBalanceRef = useRef<boolean>(counterBalance);
+  const autoShoulderRef = useRef<boolean>(autoShoulder);
   const headLookAtEnabledRef = useRef<boolean>(headLookAtEnabled);
   const headLookAtTargetRef = useRef<Vec3>(headLookAtTarget);
   const pinLeftHandRef = useRef<boolean>(pinLeftHand);
@@ -220,6 +242,7 @@ export function useStudioStore() {
   hipPivotRef.current = hipPivot;
   isolateArmsRef.current = isolateArms;
   counterBalanceRef.current = counterBalance;
+  autoShoulderRef.current = autoShoulder;
   headLookAtEnabledRef.current = headLookAtEnabled;
   headLookAtTargetRef.current = headLookAtTarget;
   pinLeftHandRef.current = pinLeftHand;
@@ -449,6 +472,15 @@ export function useStudioStore() {
     });
   }, []);
 
+  const setAutoShoulder = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
+    setAutoShoulderState((prev) => {
+      const next = typeof val === "function" ? val(prev) : val;
+      autoShoulderRef.current = next;
+      saveStudioSessionPatch({ autoShoulder: next });
+      return next;
+    });
+  }, []);
+
   const setTorsoControlPart = useCallback((part: "torso" | "shoulders") => {
     setTorsoControlPartState(part);
     if (part === "shoulders") {
@@ -458,14 +490,6 @@ export function useStudioStore() {
       setGizmoModeState("rotate");
       saveStudioSessionPatch({ selectedJoint: "Torso", gizmoMode: "rotate" });
     }
-  }, []);
-
-  const setHeadLookAtEnabled = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
-    setHeadLookAtEnabledState((prev) => {
-      const next = typeof val === "function" ? val(prev) : val;
-      headLookAtEnabledRef.current = next;
-      return next;
-    });
   }, []);
 
   const setPinLeftHand = useCallback((val: boolean | ((prev: boolean) => boolean)) => {
@@ -1069,49 +1093,7 @@ export function useStudioStore() {
         arcDirection?: ArcDirection;
         arcAmount?: number;
       }
-    ): RigClip => {
-      const cleanFrame = Math.max(0, Math.min(curr.durationFrames, Math.round(targetFrame)));
-      const basePose = evaluateClipPose(curr, cleanFrame);
-      const list = [...(curr.tracks[joint] ?? [])];
-      const idx = list.findIndex((k) => k.frame === cleanFrame);
-      const prevKf = idx >= 0 ? list[idx] : undefined;
-      const nearestPrev = [...list]
-        .filter((k) => k.frame < cleanFrame)
-        .sort((a, b) => b.frame - a.frame)[0];
-      const nextEasing = patch.easing ?? prevKf?.easing ?? nearestPrev?.easing ?? "Linear";
-      const clearStaleBezier = Boolean(patch.easing && patch.easing !== "Bezier");
-      const nextPathMode = patch.pathMode ?? prevKf?.pathMode;
-      const nextArcDir = patch.arcDirection ?? prevKf?.arcDirection;
-      const nextArcAmount = patch.arcAmount ?? prevKf?.arcAmount;
-
-      const entry: Keyframe = {
-        frame: cleanFrame,
-        pos:
-          patch.pos ??
-          prevKf?.pos ??
-          (basePose[joint].pos.some((v) => Math.abs(v) > 1e-4) ? [...basePose[joint].pos] : undefined),
-        rotDeg: patch.rotDeg ?? prevKf?.rotDeg ?? [...basePose[joint].rotDeg],
-        easing: nextEasing,
-        direction: patch.direction ?? prevKf?.direction ?? nearestPrev?.direction ?? "Out",
-        ...(nextPathMode && nextPathMode !== "auto" ? { pathMode: nextPathMode } : {}),
-        ...(nextPathMode === "curved" && nextArcDir && nextArcDir !== "auto"
-          ? { arcDirection: nextArcDir }
-          : nextPathMode === undefined && nextArcDir && nextArcDir !== "auto"
-            ? { arcDirection: nextArcDir }
-            : {}),
-        ...(nextPathMode === "curved" && typeof nextArcAmount === "number"
-          ? { arcAmount: Math.round(nextArcAmount * 100) / 100 }
-          : nextPathMode === undefined && typeof nextArcAmount === "number"
-            ? { arcAmount: Math.round(nextArcAmount * 100) / 100 }
-            : {}),
-        ...(!clearStaleBezier && prevKf?.rotTangents ? { rotTangents: prevKf.rotTangents } : {}),
-        ...(!clearStaleBezier && prevKf?.posTangents ? { posTangents: prevKf.posTangents } : {}),
-      };
-      if (idx >= 0) list[idx] = entry;
-      else list.push(entry);
-      list.sort((a, b) => a.frame - b.frame);
-      return { ...curr, tracks: { ...curr.tracks, [joint]: list } };
-    },
+    ): RigClip => mutateJointKeyframe(curr, joint, targetFrame, patch),
     []
   );
 
@@ -1139,10 +1121,17 @@ export function useStudioStore() {
         return;
       }
 
+      const isAutoShoulderEdit =
+        (joint === "Left Arm" || joint === "Right Arm") &&
+        autoShoulderRef.current &&
+        Boolean(patch.rotDeg) &&
+        !patch.pos;
+
       const isFloorAffected =
-        floorLockRef.current &&
-        (patch.pos || patch.rotDeg) &&
-        (joint === "Torso" || joint === "HumanoidRootPart" || joint === "Left Leg" || joint === "Right Leg");
+        isAutoShoulderEdit ||
+        (floorLockRef.current &&
+          Boolean(patch.pos || patch.rotDeg) &&
+          (joint === "Torso" || joint === "HumanoidRootPart" || joint === "Left Leg" || joint === "Right Leg"));
 
       if (isFloorAffected) {
         const baseClip = tx && previewOnly ? tx.startEntry.clip : clipRef.current;
@@ -1162,6 +1151,7 @@ export function useStudioStore() {
           pinLeftHand: pinLeftHandRef.current,
           pinRightHand: pinRightHandRef.current,
           counterBalance: counterBalanceRef.current,
+          autoShoulder: autoShoulderRef.current,
           autoArmClearance: true,
         });
         const touched: JointName[] = [joint];
@@ -1217,10 +1207,76 @@ export function useStudioStore() {
       }
 
       const curr = clipRef.current;
-      const hasExisting = (curr.tracks[joint] ?? []).some((k) => k.frame === f);
       const hasTimingOrPathPatch = Boolean(
         patch.easing || patch.direction || patch.pathMode || patch.arcDirection || patch.arcAmount !== undefined
       );
+      const isSmartHeadDriven =
+        !isFloorAffected &&
+        (joint === "Torso" || joint === "HumanoidRootPart") &&
+        Boolean(patch.pos || patch.rotDeg) &&
+        !lockedJointsRef.current.Head &&
+        (headLookAtEnabledRef.current || stabilizeHeadRef.current);
+
+      if (isSmartHeadDriven) {
+        const baseClip = tx && previewOnly ? tx.startEntry.clip : curr;
+        const basePose = tx && previewOnly ? tx.startPose : getLatestPose();
+        const baseFk = evaluateFK(basePose);
+        const solvedPose = {
+          ...basePose,
+          [joint]: {
+            pos: patch.pos ? [...patch.pos] : [...basePose[joint].pos],
+            rotDeg: patch.rotDeg ? [...patch.rotDeg] : [...basePose[joint].rotDeg],
+          },
+        };
+        if (headLookAtEnabledRef.current) {
+          solvedPose.Head = {
+            ...solvedPose.Head,
+            rotDeg: round3(unwrapEulerNear(solveHeadLookAt(solvedPose, headLookAtTargetRef.current), basePose.Head.rotDeg), 2),
+          };
+        } else if (stabilizeHeadRef.current) {
+          const afterFk = evaluateFK(solvedPose);
+          solvedPose.Head = {
+            ...solvedPose.Head,
+            rotDeg: solveSmartHeadStabilize(
+              baseFk.Head.rotationQuat,
+              afterFk.Torso.rotationQuat,
+              basePose.Head.rotDeg
+            ),
+          };
+        }
+
+        const shouldWriteClip =
+          autoKeyRef.current || (baseClip.tracks[joint] ?? []).some((k) => k.frame === f) || hasTimingOrPathPatch;
+        if (!shouldWriteClip) {
+          setScratchPose((prev) => {
+            const next = { ...(tx && previewOnly ? tx.startScratch ?? {} : prev ?? {}) };
+            next[joint] = { pos: [...solvedPose[joint].pos], rotDeg: [...solvedPose[joint].rotDeg] };
+            next.Head = { pos: [...solvedPose.Head.pos], rotDeg: [...solvedPose.Head.rotDeg] };
+            scratchPoseRef.current = next;
+            return next;
+          });
+          return;
+        }
+
+        let nextClip = mutateJointPatch(baseClip, joint, f, {
+          pos: [...solvedPose[joint].pos],
+          rotDeg: [...solvedPose[joint].rotDeg],
+          ...(patch.easing ? { easing: patch.easing } : {}),
+          ...(patch.direction ? { direction: patch.direction } : {}),
+          ...(patch.pathMode ? { pathMode: patch.pathMode } : {}),
+          ...(patch.arcDirection ? { arcDirection: patch.arcDirection } : {}),
+          ...(patch.arcAmount !== undefined ? { arcAmount: patch.arcAmount } : {}),
+        });
+        nextClip = mutateJointPatch(nextClip, "Head", f, {
+          pos: [...solvedPose.Head.pos],
+          rotDeg: [...solvedPose.Head.rotDeg],
+        });
+        if (previewOnly || tx) previewClip(nextClip);
+        else commitClipChange(nextClip, label ?? `Edit ${joint} (Smart Head)`, pushUndo);
+        return;
+      }
+
+      const hasExisting = (curr.tracks[joint] ?? []).some((k) => k.frame === f);
       if (!autoKeyRef.current && !hasExisting && !hasTimingOrPathPatch && (patch.pos || patch.rotDeg)) {
         const base = evaluateClipPose(curr, f)[joint];
         setScratchPose((prev) => {
@@ -1294,6 +1350,27 @@ export function useStudioStore() {
     [commitClipChange, mutateJointPatch, previewClip]
   );
 
+  const updateCurveKeyValue = useCallback(
+    (
+      joint: JointName,
+      targetFrame: number,
+      channel: "rot" | "pos",
+      axis: 0 | 1 | 2,
+      nextValue: number,
+      label?: string,
+      pushUndo = true
+    ) => {
+      const nextClip = updateTrackCurveKeyValue(clipRef.current, joint, targetFrame, channel, axis, nextValue);
+      if (nextClip === clipRef.current) return;
+      if (txRef.current) {
+        previewClip(nextClip);
+        return;
+      }
+      commitClipChange(nextClip, label ?? `Curve ${joint}`, pushUndo);
+    },
+    [commitClipChange, previewClip]
+  );
+
   const updateJointAtCurrentFrame = useCallback(
     (
       joint: JointName,
@@ -1338,14 +1415,17 @@ export function useStudioStore() {
       if (allJoints) {
         scratchPoseRef.current = null;
         setScratchPose(null);
-        commitClipChange(upsertClipPose(curr, f, poseNow, "Sine", "Out"), `Key All @ f${f}`);
+        commitClipChange(upsertClipPose(curr, f, poseNow), `Key All @ f${f}`);
         pushToast(`Keyed all 7 bones @ f${f}`, "success");
       } else {
         const j = overrideJoint ?? selectedJointRef.current;
         const jointsToKey: JointName[] = [j];
-        if (j === "Torso" && scratch) {
-          for (const comp of ["Left Leg", "Right Leg", "Head", "Left Arm", "Right Arm"] as const) {
-            if (scratch[comp] && !lockedJointsRef.current[comp]) {
+        if (
+          (j === "Torso" || j === "Left Arm" || j === "Right Arm" || j === "Left Leg" || j === "Right Leg") &&
+          scratch
+        ) {
+          for (const comp of ["Torso", "Left Leg", "Right Leg", "Head", "Left Arm", "Right Arm"] as const) {
+            if (comp !== j && scratch[comp] && !lockedJointsRef.current[comp]) {
               jointsToKey.push(comp);
             }
           }
@@ -1377,9 +1457,8 @@ export function useStudioStore() {
   const deleteKeyframeAt = useCallback(
     (joint: JointName, targetFrame: number) => {
       const curr = clipRef.current;
-      const existing = curr.tracks[joint] ?? [];
-      if (!existing.some((k) => k.frame === targetFrame)) return;
-      const list = existing.filter((k) => k.frame !== targetFrame);
+      const nextClip = deleteTrackKeyframes(curr, [{ joint, frame: targetFrame }]);
+      if (nextClip === curr) return;
       setSelectedKeys((prev) => prev.filter((k) => !(k.joint === joint && k.frame === targetFrame)));
       if (targetFrame === frameRef.current && scratchPoseRef.current?.[joint]) {
         setScratchPose((prev) => {
@@ -1391,7 +1470,7 @@ export function useStudioStore() {
           return cleaned;
         });
       }
-      commitClipChange({ ...curr, tracks: { ...curr.tracks, [joint]: list } }, `Delete ${joint} @ f${targetFrame}`);
+      commitClipChange(nextClip, `Delete ${joint} @ f${targetFrame}`);
     },
     [commitClipChange]
   );
@@ -1406,10 +1485,7 @@ export function useStudioStore() {
       deleteKeyframeAt(selectedJointRef.current, frameRef.current);
       return;
     }
-    const nextTracks = { ...curr.tracks };
-    for (const ref of existingSelected) {
-      nextTracks[ref.joint] = (nextTracks[ref.joint] ?? []).filter((k) => k.frame !== ref.frame);
-    }
+    const nextClip = deleteTrackKeyframes(curr, existingSelected);
     if (scratchPoseRef.current) {
       const deletingAtPlayhead = existingSelected.filter((r) => r.frame === frameRef.current);
       if (deletingAtPlayhead.length > 0) {
@@ -1425,7 +1501,7 @@ export function useStudioStore() {
     }
     const count = existingSelected.length;
     setSelectedKeys([]);
-    commitClipChange({ ...curr, tracks: nextTracks }, `Delete ${count} keyframe${count > 1 ? "s" : ""}`);
+    commitClipChange(nextClip, `Delete ${count} keyframe${count > 1 ? "s" : ""}`);
   }, [commitClipChange, deleteKeyframeAt, selectedKeys]);
 
   // Apply arbitrary keyframe replacements cleanly (supports single drag, multi-drag, copy-drag, proportional retime!)
@@ -1446,14 +1522,16 @@ export function useStudioStore() {
       const clampedTo = Math.max(0, Math.min(clipRef.current.durationFrames, Math.round(toFrame)));
       if (clampedTo === fromFrame) return;
       const curr = clipRef.current;
-      const list = [...(curr.tracks[joint] ?? [])];
-      const idx = list.findIndex((k) => k.frame === fromFrame);
-      if (idx < 0) return;
-      const moving = { ...list[idx], frame: clampedTo };
-      const filtered = list.filter((k) => k.frame !== fromFrame && k.frame !== clampedTo);
-      filtered.push(moving);
-      filtered.sort((a, b) => a.frame - b.frame);
-      applyTrackOverride({ ...curr.tracks, [joint]: filtered }, `Move ${joint} f${fromFrame}->f${clampedTo}`, previewOnly);
+      if (!(curr.tracks[joint] ?? []).some((k) => k.frame === fromFrame)) return;
+      const moved = moveTrackKeyframes(
+        curr.tracks,
+        [{ joint, frame: fromFrame }],
+        clampedTo - fromFrame,
+        curr.durationFrames,
+        false,
+        curr.loop
+      );
+      applyTrackOverride(moved.tracks, `Move ${joint} f${fromFrame}->f${clampedTo}`, previewOnly);
       setFrame(clampedTo);
     },
     [applyTrackOverride, setFrame]
@@ -1470,34 +1548,12 @@ export function useStudioStore() {
             : [];
       if (targets.length === 0) return;
 
-      const nextTracks = { ...curr.tracks };
-      const nextSelected: KeyRef[] = [];
-      let maxTargetFrame = frameRef.current;
-
-      for (const ref of targets) {
-        const list = [...(nextTracks[ref.joint] ?? [])];
-        const src = list.find((k) => k.frame === ref.frame);
-        if (!src) continue;
-        const destFrame = Math.max(0, Math.min(curr.durationFrames, src.frame + offsetFrames));
-        const dup: Keyframe = {
-          ...src,
-          frame: destFrame,
-          pos: src.pos ? [...src.pos] : undefined,
-          rotDeg: [...src.rotDeg],
-        };
-        const clean = list.filter((k) => k.frame !== destFrame);
-        clean.push(dup);
-        clean.sort((a, b) => a.frame - b.frame);
-        nextTracks[ref.joint] = clean;
-        nextSelected.push({ joint: ref.joint, frame: destFrame });
-        if (destFrame > maxTargetFrame) maxTargetFrame = destFrame;
-      }
-
-      if (nextSelected.length === 0) return;
-      setSelectedKeys(nextSelected);
-      commitClipChange({ ...curr, tracks: nextTracks }, `Duplicate ${nextSelected.length} key(s)`);
-      setFrame(maxTargetFrame);
-      pushToast(`Duplicated ${nextSelected.length} keyframe${nextSelected.length > 1 ? "s" : ""}`);
+      const res = duplicateTrackKeyframes(curr, targets, offsetFrames);
+      if (res.selected.length === 0) return;
+      setSelectedKeys(res.selected);
+      commitClipChange(res.clip, `Duplicate ${res.selected.length} key(s)`);
+      setFrame(res.maxTargetFrame);
+      pushToast(`Duplicated ${res.selected.length} keyframe${res.selected.length > 1 ? "s" : ""}`);
     },
     [commitClipChange, pushToast, selectedKeys, setFrame]
   );
@@ -1514,7 +1570,7 @@ export function useStudioStore() {
             copied.push({
               joint: ref.joint,
               dt: kf.frame - anchor,
-              kf: { ...kf, pos: kf.pos ? [...kf.pos] : undefined, rotDeg: [...kf.rotDeg] },
+              kf: cloneKeyframe(kf),
             });
           }
         }
@@ -1545,30 +1601,16 @@ export function useStudioStore() {
 
     if (cb.kind === "pose" && cb.pose) {
       setScratchPose(null);
-      commitClipChange(upsertClipPose(curr, destAnchor, cb.pose, "Sine", "Out"), `Paste Pose @ f${destAnchor}`);
+      commitClipChange(upsertClipPose(curr, destAnchor, cb.pose), `Paste Pose @ f${destAnchor}`);
       pushToast(`Pasted full pose @ f${destAnchor}`, "success");
       return;
     }
 
     if (cb.kind === "keys" && cb.keys && cb.keys.length > 0) {
-      const nextTracks = { ...curr.tracks };
-      const pastedRefs: KeyRef[] = [];
-      for (const item of cb.keys) {
-        const destFrame = Math.max(0, Math.min(curr.durationFrames, destAnchor + item.dt));
-        const list = [...(nextTracks[item.joint] ?? [])].filter((k) => k.frame !== destFrame);
-        list.push({
-          ...item.kf,
-          frame: destFrame,
-          pos: item.kf.pos ? [...item.kf.pos] : undefined,
-          rotDeg: [...item.kf.rotDeg],
-        });
-        list.sort((a, b) => a.frame - b.frame);
-        nextTracks[item.joint] = list;
-        pastedRefs.push({ joint: item.joint, frame: destFrame });
-      }
-      setSelectedKeys(pastedRefs);
-      commitClipChange({ ...curr, tracks: nextTracks }, `Paste ${pastedRefs.length} key(s) @ f${destAnchor}`);
-      pushToast(`Pasted ${pastedRefs.length} keyframe${pastedRefs.length > 1 ? "s" : ""}`, "success");
+      const pasted = pasteTrackKeyframes(curr, cb.keys, destAnchor);
+      setSelectedKeys(pasted.selected);
+      commitClipChange(pasted.clip, `Paste ${pasted.selected.length} key(s) @ f${destAnchor}`);
+      pushToast(`Pasted ${pasted.selected.length} keyframe${pasted.selected.length > 1 ? "s" : ""}`, "success");
     }
   }, [commitClipChange, pushToast]);
 
@@ -1617,7 +1659,7 @@ export function useStudioStore() {
     const planted = solvePlantFeet(poseNow, "lowest", 0, "Torso");
     scratchPoseRef.current = null;
     setScratchPose(null);
-    commitClipChange(upsertClipPose(clipRef.current, frameRef.current, planted, "Sine", "Out"), `Plant Feet @ f${frameRef.current}`);
+    commitClipChange(upsertClipPose(clipRef.current, frameRef.current, planted), `Plant Feet @ f${frameRef.current}`);
   }, [commitClipChange, getLatestPose]);
 
   const centerAndPlantFeetAtCurrentFrame = useCallback(() => {
@@ -1626,7 +1668,7 @@ export function useStudioStore() {
     scratchPoseRef.current = null;
     setScratchPose(null);
     commitClipChange(
-      upsertClipPose(clipRef.current, frameRef.current, fixed, "Sine", "Out"),
+      upsertClipPose(clipRef.current, frameRef.current, fixed),
       `Center & Plant Feet @ f${frameRef.current}`
     );
     pushToast(`Pies centrados y plantados @ f${frameRef.current}`, "success");
@@ -1637,7 +1679,7 @@ export function useStudioStore() {
       const mirrored = mirrorPoseLR(getLatestPose(), scope);
       setScratchPose(null);
       commitClipChange(
-        upsertClipPose(clipRef.current, frameRef.current, mirrored, "Sine", "Out"),
+        upsertClipPose(clipRef.current, frameRef.current, mirrored),
         `Mirror Pose (${scope}) @ f${frameRef.current}`
       );
     },
@@ -1650,7 +1692,7 @@ export function useStudioStore() {
     scratchPoseRef.current = null;
     setScratchPose(null);
     commitClipChange(
-      upsertClipPose(clipRef.current, frameRef.current, fixed, "Sine", "Out"),
+      upsertClipPose(clipRef.current, frameRef.current, fixed),
       `Reattach Sockets @ f${frameRef.current}`
     );
     pushToast(
@@ -1737,13 +1779,27 @@ export function useStudioStore() {
     [commitClipChange, getLatestPose, mutateJointPatch, previewClip]
   );
 
+  const computeFrontLookAtTarget = useCallback((pose: PoseValues): Vec3 => {
+    const fk = evaluateFK(pose);
+    const eye = getNeckEyeOrigin(fk.Torso);
+    const hasHoriz = Math.hypot(fk.Torso.forward[0], fk.Torso.forward[2]) > 0.15;
+    const fx = hasHoriz ? fk.Torso.forward[0] : 0;
+    const fz = hasHoriz ? fk.Torso.forward[2] : -1;
+    const fLen = Math.hypot(fx, fz) || 1;
+    return [
+      Math.round((eye[0] + (fx / fLen) * 4.2) * 100) / 100,
+      Math.round(eye[1] * 100) / 100,
+      Math.round((eye[2] + (fz / fLen) * 4.2) * 100) / 100,
+    ];
+  }, []);
+
   const updateHeadLookAtTarget = useCallback(
     (worldTarget: Vec3, previewOnly = false) => {
       headLookAtTargetRef.current = worldTarget;
       setHeadLookAtTargetState(worldTarget);
       if (!headLookAtEnabledRef.current || lockedJointsRef.current.Head) return;
       const poseNow = getLatestPose();
-      const rot = unwrapEulerNear(solveHeadLookAt(poseNow, worldTarget), poseNow.Head.rotDeg);
+      const rot = round3(unwrapEulerNear(solveHeadLookAt(poseNow, worldTarget), poseNow.Head.rotDeg), 2);
       if (previewOnly) {
         previewJointAtCurrentFrame("Head", { rotDeg: rot });
       } else {
@@ -1752,6 +1808,45 @@ export function useStudioStore() {
     },
     [getLatestPose, previewJointAtCurrentFrame, updateJointAtCurrentFrame]
   );
+
+  const setHeadLookAtEnabled = useCallback(
+    (val: boolean | ((prev: boolean) => boolean)) => {
+      const next = typeof val === "function" ? val(headLookAtEnabledRef.current) : val;
+      headLookAtEnabledRef.current = next;
+      setHeadLookAtEnabledState(next);
+      if (next) {
+        const poseNow = getLatestPose();
+        const fk = evaluateFK(poseNow);
+        const eye = getNeckEyeOrigin(fk.Torso);
+        const cur = headLookAtTargetRef.current;
+        const toCur = [cur[0] - eye[0], cur[1] - eye[1], cur[2] - eye[2]];
+        const dist = Math.hypot(toCur[0], toCur[1], toCur[2]);
+        const fwdDot = toCur[0] * fk.Torso.forward[0] + toCur[2] * fk.Torso.forward[2];
+        let target = cur;
+        if (dist < 0.8 || dist > 7.5 || fwdDot < 0.25) {
+          target = computeFrontLookAtTarget(poseNow);
+          headLookAtTargetRef.current = target;
+          setHeadLookAtTargetState(target);
+        }
+        if (!lockedJointsRef.current.Head) {
+          const rot = round3(unwrapEulerNear(solveHeadLookAt(poseNow, target), poseNow.Head.rotDeg), 2);
+          updateJointAtCurrentFrame("Head", { rotDeg: rot }, `Enable Look-At @ f${frameRef.current}`);
+        }
+      }
+    },
+    [computeFrontLookAtTarget, getLatestPose, updateJointAtCurrentFrame]
+  );
+
+  const resetHeadLookAtTarget = useCallback(() => {
+    const poseNow = getLatestPose();
+    const target = computeFrontLookAtTarget(poseNow);
+    headLookAtTargetRef.current = target;
+    setHeadLookAtTargetState(target);
+    if (headLookAtEnabledRef.current && !lockedJointsRef.current.Head) {
+      const rot = round3(unwrapEulerNear(solveHeadLookAt(poseNow, target), poseNow.Head.rotDeg), 2);
+      updateJointAtCurrentFrame("Head", { rotDeg: rot }, `Center Look-At @ f${frameRef.current}`);
+    }
+  }, [computeFrontLookAtTarget, getLatestPose, updateJointAtCurrentFrame]);
 
   const applyHeadLookAtAcrossClip = useCallback(() => {
     if (!clipRef.current.name) return;
@@ -1764,16 +1859,149 @@ export function useStudioStore() {
     );
   }, [commitClipChange, locale, pushToast]);
 
+  const stabilizeHeadInClip = useCallback(() => {
+    if (!clipRef.current.name) return;
+    scratchPoseRef.current = null;
+    setScratchPose(null);
+    commitClipChange(stabilizeHeadAcrossClip(clipRef.current, { mode: "horizon" }), "Stabilize Head (Horizon)");
+    pushToast(
+      locale === "es" ? "Cabeza estabilizada en todo el clip" : "Head stabilized across clip",
+      "success"
+    );
+  }, [commitClipChange, locale, pushToast]);
+
+  const applyAutoShouldersInClip = useCallback(() => {
+    if (!clipRef.current.name) return;
+    scratchPoseRef.current = null;
+    setScratchPose(null);
+    commitClipChange(applyAutoShouldersToClip(clipRef.current), "Auto-Shoulders Across Clip");
+    pushToast(
+      locale === "es" ? "Hombros acoplados al clip con fluidez" : "Shoulders coupled across clip",
+      "success"
+    );
+  }, [commitClipChange, locale, pushToast]);
+
+  const resizeClipDurationAction = useCallback(
+    (nextDurationFrames: number) => {
+      const curr = clipRef.current;
+      const clamped = Math.max(1, Math.round(nextDurationFrames));
+      if (clamped === curr.durationFrames) return;
+      const next = resizeClipDuration(curr, clamped);
+      scratchPoseRef.current = null;
+      setScratchPose(null);
+      commitClipChange(next, "Resize Duration");
+      if (frameRef.current > next.durationFrames) {
+        setFrame(next.durationFrames);
+      }
+    },
+    [commitClipChange, setFrame]
+  );
+
+  const toggleClipLoop = useCallback(() => {
+    const curr = clipRef.current;
+    const next = setClipLoop(curr, !curr.loop);
+    if (next === curr) return;
+    scratchPoseRef.current = null;
+    setScratchPose(null);
+    commitClipChange(next, "Toggle Loop");
+  }, [commitClipChange]);
+
+  const retimeClipDuration = useCallback(
+    (nextDurationFrames: number) => {
+      const curr = clipRef.current;
+      const oldDur = curr.durationFrames;
+      const scaled = scaleClipDuration(curr, nextDurationFrames);
+      if (scaled === curr) return;
+      const clampedFrame = Math.min(
+        scaled.durationFrames,
+        Math.round((frameRef.current * scaled.durationFrames) / Math.max(1, oldDur))
+      );
+      scratchPoseRef.current = null;
+      setScratchPose(null);
+      commitClipChange(scaled, `Retime Clip (${oldDur}f -> ${scaled.durationFrames}f)`);
+      setFrame(clampedFrame);
+      pushToast(
+        locale === "es"
+          ? `Ritmo escalado: ${oldDur}f → ${scaled.durationFrames}f`
+          : `Tempo scaled: ${oldDur}f → ${scaled.durationFrames}f`,
+        "success"
+      );
+    },
+    [commitClipChange, locale, pushToast, setFrame]
+  );
+
+  const keyShouldersAtCurrentFrame = useCallback(
+    (overrideFrame?: number) => {
+      const curr = clipRef.current;
+      const f =
+        typeof overrideFrame === "number"
+          ? Math.max(0, Math.min(curr.durationFrames, Math.round(overrideFrame)))
+          : frameRef.current;
+      const evaluated = evaluateClipPose(curr, f);
+      const scratch = f === frameRef.current ? scratchPoseRef.current : null;
+      const shoulderJoints: JointName[] = ["Torso", "Left Arm", "Right Arm"];
+      let nextClip = curr;
+      for (const target of shoulderJoints) {
+        const val = scratch?.[target] ?? evaluated[target];
+        nextClip = mutateJointPatch(nextClip, target, f, {
+          pos: [...val.pos],
+          rotDeg: [...val.rotDeg],
+        });
+      }
+      setScratchPose((prev) => {
+        if (!prev) return null;
+        const next = { ...prev };
+        for (const target of shoulderJoints) delete next[target];
+        const cleaned = Object.keys(next).length > 0 ? next : null;
+        scratchPoseRef.current = cleaned;
+        return cleaned;
+      });
+      commitClipChange(nextClip, `Key Shoulders @ f${f}`);
+      pushToast(locale === "es" ? `Hombros guardados @ f${f}` : `Keyed Shoulders @ f${f}`, "success");
+    },
+    [commitClipChange, locale, mutateJointPatch, pushToast]
+  );
+
   const applyOverlapInertia = useCallback(
     (lagFrames = 1) => {
       if (!clipRef.current.name) return;
       scratchPoseRef.current = null;
       setScratchPose(null);
-      commitClipChange(applyOverlapStagger(clipRef.current, lagFrames), `Overlap Inertia (+${lagFrames}f)`);
+      const skipHead = stabilizeHeadRef.current || headLookAtEnabledRef.current;
+      commitClipChange(
+        applyOverlapStagger(clipRef.current, lagFrames, { skipHead }),
+        `Overlap Inertia (+${lagFrames}f)`
+      );
       pushToast(
         locale === "es"
-          ? `Inercia aplicada: Cabeza y Brazos +${lagFrames}f`
-          : `Overlap inertia applied: Head & Arms +${lagFrames}f`,
+          ? skipHead
+            ? `Inercia aplicada: Brazos +${lagFrames}f`
+            : `Inercia aplicada: Cabeza y Brazos +${lagFrames}f`
+          : skipHead
+            ? `Overlap inertia applied: Arms +${lagFrames}f`
+            : `Overlap inertia applied: Head & Arms +${lagFrames}f`,
+        "success"
+      );
+    },
+    [commitClipChange, locale, pushToast]
+  );
+
+  const delayArmsFollow = useCallback(
+    (lagFrames = 1) => {
+      if (!clipRef.current.name) return;
+      const lag = Math.round(lagFrames);
+      if (lag === 0) return;
+      scratchPoseRef.current = null;
+      setScratchPose(null);
+      const sign = lag > 0 ? `+${lag}` : `${lag}`;
+      commitClipChange(
+        delayArmsBehindShoulders(clipRef.current, lag, { keepShoulderLead: true }),
+        `Arm Follow Lag (${sign}f)`
+      );
+      pushToast(
+        locale === "es"
+          ? `Brazos desfasados ${sign}f tras hombros`
+          : `Arms trailed ${sign}f behind shoulders`,
         "success"
       );
     },
@@ -1789,6 +2017,7 @@ export function useStudioStore() {
         preset,
         intensity,
         headLookAtTarget: headLookAtEnabledRef.current ? headLookAtTargetRef.current : null,
+        stabilizeHead: stabilizeHeadRef.current && !headLookAtEnabledRef.current,
       });
       const pct = Math.round(intensity * 100);
       commitClipChange(next, `Polish (${preset} ${pct}%)`);
@@ -2284,42 +2513,16 @@ export function useStudioStore() {
 
   const resetClipToRest = useCallback(() => {
     setScratchPose(null);
-    commitClipChange(upsertClipPose(clipRef.current, frameRef.current, createRestPose(), "Sine", "Out"), `Rest Pose @ f${frameRef.current}`);
+    commitClipChange(upsertClipPose(clipRef.current, frameRef.current, createRestPose()), `Rest Pose @ f${frameRef.current}`);
   }, [commitClipChange]);
 
   // --- Bezier Tangents, Curve Simplification & Breakdowner ---
   const setKeyframeTangentMode = useCallback(
-    (joint: JointName, targetFrame: number, channel: "rot" | "pos", mode: TangentMode) => {
+    (joint: JointName, targetFrame: number, channel: "rot" | "pos", mode: TangentMode, axes?: Array<0 | 1 | 2>) => {
       const curr = clipRef.current;
-      const list = [...(curr.tracks[joint] ?? [])];
-      const idx = list.findIndex((k) => k.frame === targetFrame);
-      if (idx < 0) return;
-      const prev = list[idx];
-      const chanKey = channel === "rot" ? "rotTangents" : "posTangents";
-      const existingChan = prev[chanKey];
-      const inArr: [BezierHandle2D, BezierHandle2D, BezierHandle2D] = [
-        resolveKeyframeTangentHandles(list, idx, channel, 0, curr.loop, curr.durationFrames).inHandle,
-        resolveKeyframeTangentHandles(list, idx, channel, 1, curr.loop, curr.durationFrames).inHandle,
-        resolveKeyframeTangentHandles(list, idx, channel, 2, curr.loop, curr.durationFrames).inHandle,
-      ];
-      const outArr: [BezierHandle2D, BezierHandle2D, BezierHandle2D] = [
-        resolveKeyframeTangentHandles(list, idx, channel, 0, curr.loop, curr.durationFrames).outHandle,
-        resolveKeyframeTangentHandles(list, idx, channel, 1, curr.loop, curr.durationFrames).outHandle,
-        resolveKeyframeTangentHandles(list, idx, channel, 2, curr.loop, curr.durationFrames).outHandle,
-      ];
-      list[idx] = {
-        ...prev,
-        easing: "Bezier",
-        [chanKey]:
-          mode === "auto_clamped"
-            ? { mode }
-            : {
-                mode,
-                in: existingChan?.in ?? inArr,
-                out: existingChan?.out ?? outArr,
-              },
-      };
-      commitClipChange({ ...curr, tracks: { ...curr.tracks, [joint]: list } }, `${joint} Tangents -> ${mode}`);
+      const nextClip = setTrackKeyframeTangentMode(curr, joint, targetFrame, channel, mode, axes);
+      if (nextClip === curr) return;
+      commitClipChange(nextClip, `${joint} Tangents -> ${mode}`);
     },
     [commitClipChange]
   );
@@ -2335,62 +2538,8 @@ export function useStudioStore() {
       previewOnly = false
     ) => {
       const curr = clipRef.current;
-      const list = [...(curr.tracks[joint] ?? [])];
-      const idx = list.findIndex((k) => k.frame === targetFrame);
-      if (idx < 0) return;
-      const prev = list[idx];
-      const chanKey = channel === "rot" ? "rotTangents" : "posTangents";
-      const oldChan = prev[chanKey];
-      const curMode: TangentMode =
-        oldChan?.mode === "free" ? "free" : oldChan?.mode === "vector" ? "aligned" : oldChan?.mode === "aligned" ? "aligned" : "aligned";
-
-      const inHandles: [BezierHandle2D, BezierHandle2D, BezierHandle2D] = [
-        oldChan?.in?.[0] ?? resolveKeyframeTangentHandles(list, idx, channel, 0, curr.loop, curr.durationFrames).inHandle,
-        oldChan?.in?.[1] ?? resolveKeyframeTangentHandles(list, idx, channel, 1, curr.loop, curr.durationFrames).inHandle,
-        oldChan?.in?.[2] ?? resolveKeyframeTangentHandles(list, idx, channel, 2, curr.loop, curr.durationFrames).inHandle,
-      ];
-      const outHandles: [BezierHandle2D, BezierHandle2D, BezierHandle2D] = [
-        oldChan?.out?.[0] ?? resolveKeyframeTangentHandles(list, idx, channel, 0, curr.loop, curr.durationFrames).outHandle,
-        oldChan?.out?.[1] ?? resolveKeyframeTangentHandles(list, idx, channel, 1, curr.loop, curr.durationFrames).outHandle,
-        oldChan?.out?.[2] ?? resolveKeyframeTangentHandles(list, idx, channel, 2, curr.loop, curr.durationFrames).outHandle,
-      ];
-
-      if (side === "in") {
-        const clampedDt = Math.min(-0.05, handle.dt);
-        inHandles[axis] = { dt: Math.round(clampedDt * 100) / 100, dv: Math.round(handle.dv * 100) / 100 };
-        if (curMode === "aligned") {
-          const outLen = Math.max(0.25, Math.hypot(outHandles[axis].dt, outHandles[axis].dv));
-          const inLen = Math.max(1e-4, Math.hypot(inHandles[axis].dt, inHandles[axis].dv));
-          const scale = outLen / inLen;
-          outHandles[axis] = {
-            dt: Math.max(0.05, Math.round(-inHandles[axis].dt * scale * 100) / 100),
-            dv: Math.round(-inHandles[axis].dv * scale * 100) / 100,
-          };
-        }
-      } else {
-        const clampedDt = Math.max(0.05, handle.dt);
-        outHandles[axis] = { dt: Math.round(clampedDt * 100) / 100, dv: Math.round(handle.dv * 100) / 100 };
-        if (curMode === "aligned") {
-          const inLen = Math.max(0.25, Math.hypot(inHandles[axis].dt, inHandles[axis].dv));
-          const outLen = Math.max(1e-4, Math.hypot(outHandles[axis].dt, outHandles[axis].dv));
-          const scale = inLen / outLen;
-          inHandles[axis] = {
-            dt: Math.min(-0.05, Math.round(-outHandles[axis].dt * scale * 100) / 100),
-            dv: Math.round(-outHandles[axis].dv * scale * 100) / 100,
-          };
-        }
-      }
-
-      list[idx] = {
-        ...prev,
-        easing: "Bezier",
-        [chanKey]: {
-          mode: curMode,
-          in: inHandles,
-          out: outHandles,
-        },
-      };
-      const nextClip: RigClip = { ...curr, tracks: { ...curr.tracks, [joint]: list } };
+      const nextClip = setTrackKeyframeTangentHandle(curr, joint, targetFrame, channel, axis, side, handle);
+      if (nextClip === curr) return;
       if (previewOnly || txRef.current) {
         previewClip(nextClip);
       } else {
@@ -2411,7 +2560,10 @@ export function useStudioStore() {
         const list = curr.tracks[j] ?? [];
         if (list.length === 0) continue;
         beforeCount += list.length;
-        const reduced = simplifyTrackToBezier(list);
+        const reduced = simplifyTrackToBezier(list, 2.2, 0.025, {
+          loop: curr.loop,
+          durationFrames: curr.durationFrames,
+        });
         afterCount += reduced.length;
         nextTracks[j] = reduced;
       }
@@ -2720,7 +2872,18 @@ export function useStudioStore() {
     deleteClipByName: deleteClipByNameAction,
     clipsList,
     clip,
-    setClip: (nextClip: RigClip, label = "Update Clip Meta") => commitClipChange(nextClip, label, true),
+    setClip: (nextClip: RigClip, label = "Update Clip Meta") => {
+      const curr = clipRef.current;
+      const reconciled =
+        nextClip.tracks === curr.tracks &&
+        (nextClip.loop !== curr.loop || nextClip.durationFrames !== curr.durationFrames)
+          ? {
+              ...nextClip,
+              tracks: reconcileClipTopologyChange(curr, nextClip.loop, nextClip.durationFrames).tracks,
+            }
+          : nextClip;
+      commitClipChange(reconciled, label, true);
+    },
     fetchClip,
     createNewClip,
     duplicateCurrentClip,
@@ -2763,19 +2926,29 @@ export function useStudioStore() {
     setIsolateArms,
     counterBalance,
     setCounterBalance,
+    autoShoulder,
+    setAutoShoulder,
     torsoControlPart,
     setTorsoControlPart,
     headLookAtEnabled,
     setHeadLookAtEnabled,
     headLookAtTarget,
     updateHeadLookAtTarget,
+    resetHeadLookAtTarget,
     applyHeadLookAtAcrossClip,
+    stabilizeHeadInClip,
+    applyAutoShouldersInClip,
+    resizeClipDuration: resizeClipDurationAction,
+    toggleClipLoop,
+    retimeClipDuration,
+    keyShouldersAtCurrentFrame,
     pinLeftHand,
     setPinLeftHand,
     pinRightHand,
     setPinRightHand,
     previewShoulderTwist,
     applyOverlapInertia,
+    delayArmsFollow,
     polishCurrentClip,
     locale,
     setLocale,
@@ -2813,6 +2986,7 @@ export function useStudioStore() {
     cancelTransaction,
     previewJointAtCurrentFrame,
     updateJointAtFrame,
+    updateCurveKeyValue,
     updateJointAtCurrentFrame,
     applyTrackOverride,
     keyCurrentPose,

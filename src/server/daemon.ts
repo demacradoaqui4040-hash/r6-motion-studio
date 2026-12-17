@@ -57,6 +57,14 @@ import {
   switchClipBranch,
   updateProjectMeta,
 } from "./clipStore.js";
+import {
+  extractRotoscopeSession,
+  getRotoscopeFramePath,
+  getRotoscopeSession,
+  listWorkspaceVideoPresets,
+  solveRotoscopeSession,
+  type RotoscopeSolveRequest,
+} from "./rotoscope.js";
 import { captureMultiAngleStrip } from "./snapshot.js";
 
 const PORT = Number(process.env.ANIM_STUDIO_PORT ?? 4177);
@@ -715,6 +723,81 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, result);
         return;
       }
+    }
+
+    // --- Video Rotoscope & R6 Auto-Tracker API ---
+    if (pathname === "/api/rotoscope/presets" && req.method === "GET") {
+      sendJson(res, 200, { presets: listWorkspaceVideoPresets() });
+      return;
+    }
+
+    if (pathname === "/api/rotoscope/extract" && req.method === "POST") {
+      const body = await readJsonBody<{
+        videoPath?: string;
+        fileName?: string;
+        dataBase64?: string;
+        startSec?: number;
+        durationSec?: number;
+        fps?: number;
+        maxFrames?: number;
+        roi?: [number, number, number, number];
+      }>(req);
+      const session = await extractRotoscopeSession(body);
+      sendJson(res, 200, { session });
+      return;
+    }
+
+    const matchRotoFrame = pathname.match(/^\/api\/rotoscope\/sessions\/([^/]+)\/frames\/([^/]+)$/);
+    if (matchRotoFrame && req.method === "GET") {
+      const sid = decodeURIComponent(matchRotoFrame[1]);
+      const fname = decodeURIComponent(matchRotoFrame[2]);
+      const absPath = getRotoscopeFramePath(sid, fname);
+      if (!absPath) {
+        sendJson(res, 404, { error: "Rotoscope frame not found" });
+        return;
+      }
+      const ext = path.extname(absPath).toLowerCase();
+      res.writeHead(200, { "Content-Type": ext === ".png" ? "image/png" : "image/jpeg" });
+      fs.createReadStream(absPath).pipe(res);
+      return;
+    }
+
+    const matchRotoSolve = pathname.match(/^\/api\/rotoscope\/sessions\/([^/]+)\/solve$/);
+    if (matchRotoSolve && req.method === "POST") {
+      const sid = decodeURIComponent(matchRotoSolve[1]);
+      const body = await readJsonBody<RotoscopeSolveRequest>(req);
+      const result = await solveRotoscopeSession(sid, body);
+      if (result.clip && body.applyToClip !== false) {
+        const focusFrame = body.solveFrames && body.solveFrames.length === 1 ? body.solveFrames[0] : 0;
+        updateFocusForClip(result.clip.name, { frame: focusFrame, projectId: body.projectId });
+        broadcast({
+          type: "clip_list_changed",
+          clips: listClips(body.projectId),
+          projects: listProjects(),
+          clip: result.clip,
+          source: "rotoscope",
+        });
+        broadcast({
+          type: "clip_updated",
+          clip: result.clip,
+          focusFrame,
+          source: "rotoscope",
+        });
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const matchRotoSession = pathname.match(/^\/api\/rotoscope\/sessions\/([^/]+)$/);
+    if (matchRotoSession && req.method === "GET") {
+      const sid = decodeURIComponent(matchRotoSession[1]);
+      const session = getRotoscopeSession(sid);
+      if (!session) {
+        sendJson(res, 404, { error: "Rotoscope session not found" });
+        return;
+      }
+      sendJson(res, 200, { session });
+      return;
     }
 
     // Optional built client fallback when running headless without Vite

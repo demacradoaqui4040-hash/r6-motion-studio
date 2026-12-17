@@ -25,8 +25,8 @@ export function resolvePlayStartFrame(
 }
 
 /**
- * Advances the playhead by `steps` frames with inclusive loop wrapping (`0..durationFrames`)
- * or exact end/start clamping when looping is disabled.
+ * Advances the playhead by `steps` frames with circular loop wrapping (`0..durationFrames-1`,
+ * avoiding duplicate `f[dur]`/`f0` stutter) or exact end/start clamping when looping is disabled.
  */
 export function advancePlaybackFrame(
   currentFrame: number,
@@ -41,7 +41,7 @@ export function advancePlaybackFrame(
   const rawNext = currentFrame + steps;
 
   if (loop) {
-    const span = max + 1;
+    const span = Math.max(1, max);
     const wrapped = ((rawNext % span) + span) % span;
     return { frame: wrapped, reachedEnd: false };
   }

@@ -47,7 +47,8 @@ export function applyRigMaterials(
   skin: SkinPreset,
   selectedJoint: JointName,
   hoveredJoint: JointName | null = null,
-  propRoots: THREE.Object3D[] = []
+  propRoots: THREE.Object3D[] = [],
+  xrayRig = false
 ): void {
   for (const partName of BODY_MESH_NAMES) {
     const mat = materials[partName];
@@ -85,6 +86,9 @@ export function applyRigMaterials(
       mat.emissive.setHex(0x000000);
       mat.emissiveIntensity = 0;
     }
+    mat.transparent = xrayRig;
+    mat.opacity = xrayRig ? 0.34 : 1.0;
+    mat.depthWrite = !xrayRig;
     mat.needsUpdate = true;
   }
 
@@ -95,6 +99,9 @@ export function applyRigMaterials(
     eyes.children.forEach((child) => {
       if (child instanceof THREE.Mesh && child.material instanceof THREE.MeshPhysicalMaterial) {
         child.material.color.setHex(0x16181e);
+        child.material.transparent = xrayRig;
+        child.material.opacity = xrayRig ? 0.45 : 1.0;
+        child.material.depthWrite = !xrayRig;
         child.material.needsUpdate = true;
       }
     });
