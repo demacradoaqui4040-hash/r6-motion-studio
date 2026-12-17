@@ -5,7 +5,13 @@ import {
   retainChannelTangentsForKeyframe,
   sanitizeAlignedMissingSide,
 } from "./keyframeOps.js";
-import { evaluateClipPose } from "./kinematics.js";
+import {
+  evaluateClipPose,
+  findTrackSegmentAtFrame,
+  sortKeyframes,
+  subdivideTrackBezierAtFrame,
+  usesBezierSegment,
+} from "./kinematics.js";
 import {
   add3,
   eulerXYZDegFromQuat,
@@ -1021,7 +1027,38 @@ export function upsertClipPose(
     const list = [...origList];
     const idx = list.findIndex((k) => k.frame === frame);
     const existing = idx >= 0 ? list[idx] : undefined;
-    const nextEasing = easing ?? existing?.easing ?? "Sine";
+    const sortedOrig = sortKeyframes(origList);
+    const seg = !existing
+      ? findTrackSegmentAtFrame(sortedOrig, frame, clip.loop, nextDuration)
+      : null;
+    const nextEasing = easing ?? existing?.easing ?? seg?.owner.easing ?? "Sine";
+    const nextDirection = direction ?? existing?.direction ?? seg?.owner.direction ?? "Out";
+
+    if (
+      !existing &&
+      seg &&
+      usesBezierSegment(sortedOrig[seg.idxA], sortedOrig[seg.idxB]) &&
+      nextEasing === "Bezier"
+    ) {
+      const sub = subdivideTrackBezierAtFrame(origList, frame, clip.loop, nextDuration, {
+        overridePos: val.pos,
+        overrideRotDeg: val.rotDeg,
+        explicitEasing: easing,
+        explicitDirection: direction,
+      });
+      if (sub.didSubdivide) {
+        nextTracks[joint] = pruneLostBezierSegmentTangents(
+          origList,
+          sub.track,
+          clip.loop,
+          clip.durationFrames,
+          clip.loop,
+          nextDuration
+        );
+        continue;
+      }
+    }
+
     let rotTangents: ChannelTangents | undefined;
     let posTangents: ChannelTangents | undefined;
     if (easing === undefined) {
@@ -1045,7 +1082,7 @@ export function upsertClipPose(
       pos: val.pos[0] !== 0 || val.pos[1] !== 0 || val.pos[2] !== 0 ? [...val.pos] : undefined,
       rotDeg: [...val.rotDeg],
       easing: nextEasing,
-      direction: direction ?? existing?.direction ?? "Out",
+      direction: nextDirection,
       ...(existing?.pathMode ? { pathMode: existing.pathMode } : {}),
       ...(existing?.arcDirection ? { arcDirection: existing.arcDirection } : {}),
       ...(typeof existing?.arcAmount === "number" ? { arcAmount: existing.arcAmount } : {}),

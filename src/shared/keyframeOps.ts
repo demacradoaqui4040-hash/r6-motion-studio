@@ -1,4 +1,9 @@
-import { evaluateClipPose, resolveKeyframeTangentHandles } from "./kinematics.js";
+import {
+  evaluateClipPose,
+  findTrackSegmentAtFrame,
+  resolveKeyframeTangentHandles,
+  subdivideTrackBezierAtFrame,
+} from "./kinematics.js";
 import { R6_HIERARCHY_ORDER } from "./rigSchema.js";
 import {
   cloneChannelTangents,
@@ -116,17 +121,53 @@ export function mutateJointKeyframe(
   const list = [...origList];
   const idx = list.findIndex((k) => k.frame === cleanFrame);
   const prevKf = idx >= 0 ? list[idx] : undefined;
+
+  const sortedOrig = sortKeyframes(origList);
+  const seg = !prevKf
+    ? findTrackSegmentAtFrame(sortedOrig, cleanFrame, curr.loop, curr.durationFrames)
+    : null;
+
+  const nearestPrev = [...list]
+    .filter((k) => k.frame < cleanFrame)
+    .sort((a, b) => b.frame - a.frame)[0];
+
+  const nextEasing = patch.easing ?? prevKf?.easing ?? seg?.owner.easing ?? nearestPrev?.easing ?? "Linear";
+  const nextDirection = patch.direction ?? prevKf?.direction ?? seg?.owner.direction ?? nearestPrev?.direction ?? "Out";
+
+  if (
+    !prevKf &&
+    seg &&
+    usesBezierSegment(sortedOrig[seg.idxA], sortedOrig[seg.idxB]) &&
+    nextEasing === "Bezier"
+  ) {
+    const sub = subdivideTrackBezierAtFrame(origList, cleanFrame, curr.loop, curr.durationFrames, {
+      overridePos: patch.pos,
+      overrideRotDeg: patch.rotDeg,
+      explicitEasing: patch.easing,
+      explicitDirection: patch.direction,
+      pathMode: patch.pathMode,
+      arcDirection: patch.arcDirection,
+      arcAmount: patch.arcAmount,
+    });
+    if (sub.didSubdivide) {
+      const prunedList = pruneLostBezierSegmentTangents(
+        origList,
+        sub.track,
+        curr.loop,
+        curr.durationFrames,
+        curr.loop,
+        curr.durationFrames
+      );
+      return { ...curr, tracks: { ...curr.tracks, [joint]: prunedList } };
+    }
+  }
+
   const needBasePose =
     !prevKf ||
     (patch.rotDeg === undefined && !prevKf.rotDeg) ||
     (patch.pos === undefined && !prevKf.pos);
   const basePose = needBasePose ? evaluateClipPose(curr, cleanFrame) : null;
 
-  const nearestPrev = [...list]
-    .filter((k) => k.frame < cleanFrame)
-    .sort((a, b) => b.frame - a.frame)[0];
-
-  const nextEasing = patch.easing ?? prevKf?.easing ?? nearestPrev?.easing ?? "Linear";
   const nextPathMode = patch.pathMode ?? prevKf?.pathMode;
   const nextArcDir = patch.arcDirection ?? prevKf?.arcDirection;
   const nextArcAmount = patch.arcAmount ?? prevKf?.arcAmount;
@@ -189,7 +230,7 @@ export function mutateJointKeyframe(
     pos: nextPos,
     rotDeg: nextRot,
     easing: nextEasing,
-    direction: patch.direction ?? prevKf?.direction ?? nearestPrev?.direction ?? "Out",
+    direction: nextDirection,
     ...(nextPathMode && nextPathMode !== "auto" ? { pathMode: nextPathMode } : {}),
     ...(nextPathMode === "curved" && nextArcDir && nextArcDir !== "auto"
       ? { arcDirection: nextArcDir }

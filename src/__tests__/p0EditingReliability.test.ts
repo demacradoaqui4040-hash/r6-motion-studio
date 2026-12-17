@@ -407,12 +407,21 @@ test("P0-5: Curve-key isolation, Bezier auto_clamped init, easing cleanup, batch
   assert.deepEqual(posPatched.tracks["Right Arm"]![0].rotDeg, [10, 20, 30]);
   assert.equal(posPatched.tracks["Right Arm"]![0].rotTangents?.out?.[0]?.dv, 15);
 
-  // New intermediate key on Bezier track gets explicit auto_clamped tangents & rounded basePose
+  // New intermediate key on Bezier track performs exact De Casteljau subdivision preserving [0..12]
   const inserted = mutateJointKeyframe(clip, "Right Arm", 6, { pos: [0.25, 0.35, 0.45] });
   const k6 = inserted.tracks["Right Arm"]!.find((k) => k.frame === 6)!;
   assert.equal(k6.easing, "Bezier");
-  assert.deepEqual(k6.rotTangents, { mode: "auto_clamped" });
-  assert.deepEqual(k6.posTangents, { mode: "auto_clamped" });
+  assert.ok(k6.rotTangents?.in?.[0] && k6.rotTangents?.out?.[0], "Subdivided rotTangents must preserve curve");
+  assert.ok(k6.posTangents?.in?.[0] && k6.posTangents?.out?.[0], "Subdivided posTangents must preserve curve");
+  for (let s = 0; s <= 48; s++) {
+    const f = s / 4;
+    const orig = sampleTrackAtFrame(clip.tracks["Right Arm"]!, f, 12, false);
+    const post = sampleTrackAtFrame(inserted.tracks["Right Arm"]!, f, 12, false);
+    for (let ax = 0; ax < 3; ax++) {
+      assert.ok(Math.abs(post.rotDeg[ax] - orig.rotDeg[ax]) < 1e-9);
+      assert.ok(Math.abs(post.pos[ax] - orig.pos[ax]) < 1e-9);
+    }
+  }
 
   // Switching easing away from Bezier retains outgoing tangents needed by an adjacent Bezier segment,
   // and clears them once neither adjacent segment uses Bezier

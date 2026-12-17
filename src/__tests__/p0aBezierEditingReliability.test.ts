@@ -1434,8 +1434,19 @@ test("P0-A.5 (4): subdivide_keys, deleteTrackKeyframes (2->1 & 4->3), and moveTr
       joints: ["Right Arm"],
     });
     const afterSubBez = readClip("sub-inherit-bez")!;
-    assert.deepEqual(afterSubBez.tracks["Right Arm"]!.find((k) => k.frame === 10)!.rotTangents?.out?.[0], { dt: 4, dv: -60 });
-    assert.deepEqual(afterSubBez.tracks["Right Arm"]!.find((k) => k.frame === 10)!.posTangents?.out?.[1], { dt: 4, dv: -0.7 });
+    const f10After = afterSubBez.tracks["Right Arm"]!.find((k) => k.frame === 10)!;
+    const f10OutRot = f10After.rotTangents?.out?.[0];
+    const f10OutPos = f10After.posTangents?.out?.[1];
+    assert.ok(f10OutRot && f10OutRot.dt > 0 && f10OutRot.dt < 4);
+    assert.ok(Math.abs(f10OutRot.dv / f10OutRot.dt - -15) < 1e-9, "subdivide_keys must preserve initial rot slope");
+    assert.ok(f10OutPos && f10OutPos.dt > 0 && f10OutPos.dt < 4);
+    assert.ok(Math.abs(f10OutPos.dv / f10OutPos.dt - -0.7 / 4) < 1e-9, "subdivide_keys must preserve initial pos slope");
+    for (let f = 10; f <= 20; f += 0.25) {
+      const origP = evaluateClipPose(subBase, f)["Right Arm"];
+      const postP = evaluateClipPose(afterSubBez, f)["Right Arm"];
+      assert.ok(Math.abs(postP.rotDeg[0] - origP.rotDeg[0]) < 1e-9);
+      assert.ok(Math.abs(postP.pos[1] - origP.pos[1]) < 1e-9);
+    }
   } finally {
     if (prevDir === undefined) delete process.env.ANIM_STUDIO_PROJECTS_DIR;
     else process.env.ANIM_STUDIO_PROJECTS_DIR = prevDir;

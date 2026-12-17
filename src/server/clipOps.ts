@@ -16,6 +16,8 @@ import {
   evaluateFK,
   mirrorClipLR,
   solvePinFeet,
+  subdivideTrackBezierAtFrame,
+  usesBezierSegment,
 } from "../shared/kinematics.js";
 import { R6_HIERARCHY_ORDER } from "../shared/rigSchema.js";
 import { analyzeClipTelemetry, analyzePoseTelemetry, formatTelemetryForAI } from "../shared/telemetry.js";
@@ -981,30 +983,50 @@ export function editClipKeyframes(name: string, op: KeyframeEditOp) {
       for (const j of subJoints) {
         const origTrack = nextTracks[j] ?? [];
         const list = [...origTrack].sort((a, b) => a.frame - b.frame);
-        const inserts: Keyframe[] = [];
+        const bezierMidFrames: number[] = [];
+        const fallbackInserts: Keyframe[] = [];
+        const seenFrames = new Set(list.map((k) => k.frame));
+
         for (let i = 0; i < list.length - 1; i++) {
           const kA = list[i];
           const kB = list[i + 1];
           if (kA.frame < sF || kB.frame > eF) continue;
           const gap = kB.frame - kA.frame;
           if (gap < subs + 1) continue;
+          const targetEasing = op.easing ?? kB.easing;
+          const splitAsBezier = usesBezierSegment(kA, kB) && targetEasing === "Bezier";
+
           for (let s = 1; s <= subs; s++) {
             const midF = Math.round(kA.frame + (gap * s) / (subs + 1));
-            if (midF <= kA.frame || midF >= kB.frame) continue;
-            if (list.some((k) => k.frame === midF) || inserts.some((k) => k.frame === midF)) continue;
-            const poseAtMid = evaluateClipPose(existing, midF);
-            inserts.push(
-              makeKeyframe(
-                midF,
-                poseAtMid[j],
-                op.easing ?? kB.easing,
-                op.direction ?? kB.direction
-              )
-            );
+            if (midF <= kA.frame || midF >= kB.frame || seenFrames.has(midF)) continue;
+            seenFrames.add(midF);
+            if (splitAsBezier) {
+              bezierMidFrames.push(midF);
+            } else {
+              const poseAtMid = evaluateClipPose(existing, midF);
+              fallbackInserts.push(
+                makeKeyframe(
+                  midF,
+                  poseAtMid[j],
+                  targetEasing,
+                  op.direction ?? kB.direction
+                )
+              );
+            }
           }
         }
-        let updatedList = list;
-        for (const ins of inserts) {
+
+        let updatedList = list.map((k) => cloneKeyframe(k));
+        for (const midF of bezierMidFrames) {
+          const sub = subdivideTrackBezierAtFrame(updatedList, midF, existing.loop, nextDuration, {
+            explicitEasing: op.easing,
+            explicitDirection: op.direction,
+          });
+          if (sub.didSubdivide) {
+            updatedList = sub.track;
+          }
+        }
+        for (const ins of fallbackInserts) {
           updatedList = upsertTrackKey(updatedList, ins, existing.loop, nextDuration);
         }
         nextTracks[j] = pruneLostBezierSegmentTangents(

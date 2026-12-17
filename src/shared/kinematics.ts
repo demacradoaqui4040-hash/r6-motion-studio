@@ -1,4 +1,4 @@
-import { computeAutoClampedSlope, evaluateCubicBezierAtX, evaluateEasing } from "./easing.js";
+import { computeAutoClampedSlope, evaluateCubicBezierAtX, evaluateEasing, splitCubicBezier1D } from "./easing.js";
 import {
   add3,
   cross3,
@@ -24,6 +24,8 @@ import {
   cloneChannelTangents,
   cloneFiniteHandle,
   cloneKeyframe,
+  compactChannelTangents,
+  getKeyframeEffectiveAxisMode,
   getTrackBezierHandleVisibility,
   mirrorKeyframeLR,
   pruneLostBezierSegmentTangents,
@@ -32,10 +34,12 @@ import {
   usesBezierSegment,
 } from "./tangentReconcile.js";
 import type {
+  ArcDirection,
   AxisTangentModes,
   BezierHandle2D,
   BezierHandleTuple,
   ChannelTangents,
+  EasingDirection,
   EasingStyle,
   EvaluatedPart,
   IkPoseRequest,
@@ -43,6 +47,7 @@ import type {
   JointTransformValue,
   Keyframe,
   LimbJoint,
+  PathMode,
   PoseValues,
   Quat,
   RigClip,
@@ -326,6 +331,321 @@ export function resolveSegmentBezierControls(
   }
 
   return { outHandle: outH, inHandle: inH, modeA: tA.mode, modeB: tB.mode };
+}
+
+export interface TrackSegmentMatch {
+  idxA: number;
+  idxB: number;
+  isWrap: boolean;
+  x0: number;
+  x3: number;
+  xSplit: number;
+  owner: Keyframe;
+}
+
+/**
+ * Finds the segment `[idxA..idxB]` containing `targetFrame` strictly between two existing keys
+ * (covering both interior spans and open-loop wrap spans `< durationFrames`), or `null` if
+ * `targetFrame` already has a keyframe or lies outside any active span.
+ */
+export function findTrackSegmentAtFrame(
+  sorted: Keyframe[],
+  targetFrame: number,
+  loop: boolean,
+  durationFrames: number
+): TrackSegmentMatch | null {
+  if (sorted.length < 2) return null;
+  const cleanFrame = Math.round(targetFrame);
+  if (sorted.some((k) => Math.round(k.frame) === cleanFrame)) return null;
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (a.frame < cleanFrame && cleanFrame < b.frame) {
+      return {
+        idxA: i,
+        idxB: i + 1,
+        isWrap: false,
+        x0: a.frame,
+        x3: b.frame,
+        xSplit: cleanFrame,
+        owner: b,
+      };
+    }
+  }
+
+  const lastIdx = sorted.length - 1;
+  const last = sorted[lastIdx];
+  const first = sorted[0];
+  // Never match cleanFrame === durationFrames as an open-loop wrap split: keying at durationFrames closes the loop
+  if (
+    loop &&
+    durationFrames > last.frame &&
+    first.frame < last.frame &&
+    cleanFrame >= 0 &&
+    cleanFrame < durationFrames &&
+    (cleanFrame < first.frame || cleanFrame > last.frame)
+  ) {
+    const span = durationFrames - last.frame + first.frame;
+    if (span > 0) {
+      const xSplit =
+        cleanFrame >= last.frame ? cleanFrame - last.frame : cleanFrame + durationFrames - last.frame;
+      return {
+        idxA: lastIdx,
+        idxB: 0,
+        isWrap: true,
+        x0: 0,
+        x3: span,
+        xSplit,
+        owner: first,
+      };
+    }
+  }
+
+  return null;
+}
+
+export interface SubdivideTrackBezierOptions {
+  overridePos?: Vec3;
+  overrideRotDeg?: Vec3;
+  explicitEasing?: EasingStyle;
+  explicitDirection?: EasingDirection;
+  pathMode?: PathMode;
+  arcDirection?: ArcDirection;
+  arcAmount?: number;
+}
+
+export interface SubdivideTrackBezierResult {
+  didSubdivide: boolean;
+  track: Keyframe[];
+  insertedFrame?: number;
+  segmentOwnerEasing?: EasingStyle;
+  segmentOwnerDirection?: EasingDirection;
+}
+
+function areSplitHandlesCollinear(inH: BezierHandle2D, outH: BezierHandle2D): boolean {
+  if (inH.dt >= -1e-6 || outH.dt <= 1e-6) return false;
+  const sIn = inH.dv / inH.dt;
+  const sOut = outH.dv / outH.dt;
+  if (!Number.isFinite(sIn) || !Number.isFinite(sOut)) return false;
+  const tol = 1e-3 * Math.max(1, Math.abs(sIn), Math.abs(sOut));
+  return Math.abs(sIn - sOut) <= tol;
+}
+
+function readChannelBuffer(kf: Keyframe, channel: "rot" | "pos") {
+  const tan = channel === "rot" ? kf.rotTangents : kf.posTangents;
+  return {
+    fallbackMode: tan?.mode ?? ("auto_clamped" as TangentMode),
+    modes: [
+      getKeyframeEffectiveAxisMode(kf, channel, 0),
+      getKeyframeEffectiveAxisMode(kf, channel, 1),
+      getKeyframeEffectiveAxisMode(kf, channel, 2),
+    ] as [TangentMode, TangentMode, TangentMode],
+    inArr: [
+      tan?.in?.[0] ? { ...tan.in[0] } : null,
+      tan?.in?.[1] ? { ...tan.in[1] } : null,
+      tan?.in?.[2] ? { ...tan.in[2] } : null,
+    ] as BezierHandleTuple,
+    outArr: [
+      tan?.out?.[0] ? { ...tan.out[0] } : null,
+      tan?.out?.[1] ? { ...tan.out[1] } : null,
+      tan?.out?.[2] ? { ...tan.out[2] } : null,
+    ] as BezierHandleTuple,
+  };
+}
+
+/**
+ * Inserts a keyframe at unkeyed `targetFrame` inside an existing Bezier segment `[A..B]`
+ * by performing exact per-channel 2D De Casteljau subdivision (`splitCubicBezier1D`).
+ * Preserves outer segments (`A.in`, `B.out`), per-axis modes, nullable handles, and artistic overshoot.
+ */
+export function subdivideTrackBezierAtFrame(
+  track: Keyframe[] | undefined,
+  targetFrame: number,
+  loop: boolean,
+  durationFrames: number,
+  opts?: SubdivideTrackBezierOptions
+): SubdivideTrackBezierResult {
+  const sorted = sortKeyframes(track ?? []).map((k) => cloneKeyframe(k));
+  const cleanFrame = Math.max(0, Math.round(targetFrame));
+  const seg = findTrackSegmentAtFrame(sorted, cleanFrame, loop, durationFrames);
+  if (!seg) {
+    return { didSubdivide: false, track: sorted };
+  }
+
+  const aOrig = sorted[seg.idxA];
+  const bOrig = sorted[seg.idxB];
+  const effectiveEasing = opts?.explicitEasing ?? seg.owner.easing;
+  if (!usesBezierSegment(aOrig, bOrig) || effectiveEasing !== "Bezier") {
+    return {
+      didSubdivide: false,
+      track: sorted,
+      segmentOwnerEasing: seg.owner.easing,
+      segmentOwnerDirection: seg.owner.direction,
+    };
+  }
+
+  const visA = getTrackBezierHandleVisibility(sorted, seg.idxA, loop, durationFrames);
+  const visB = getTrackBezierHandleVisibility(sorted, seg.idxB, loop, durationFrames);
+  const bRotSafe = unwrapRotIfSeamOrGimbalDual(bOrig.rotDeg, aOrig.rotDeg);
+  const span = seg.x3 - seg.x0;
+
+  const aNext = cloneKeyframe(aOrig);
+  const bNext = cloneKeyframe(bOrig);
+  const midRot: Vec3 = [0, 0, 0];
+  const midPos: Vec3 = [0, 0, 0];
+
+  const mChannels: { rot?: ChannelTangents; pos?: ChannelTangents } = {};
+
+  for (const channel of ["rot", "pos"] as const) {
+    const aBuf = readChannelBuffer(aNext, channel);
+    const bBuf = readChannelBuffer(bNext, channel);
+    const mModes: [TangentMode, TangentMode, TangentMode] = ["auto_clamped", "auto_clamped", "auto_clamped"];
+    const mIn: BezierHandleTuple = [null, null, null];
+    const mOut: BezierHandleTuple = [null, null, null];
+
+    let channelModified = false;
+    let mNeedsTangents = false;
+
+    for (const axis of [0, 1, 2] as const) {
+      const tA = resolveKeyframeTangentHandles(sorted, seg.idxA, channel, axis, loop, durationFrames);
+      const tB = resolveKeyframeTangentHandles(sorted, seg.idxB, channel, axis, loop, durationFrames);
+      const resolved = resolveSegmentBezierControls(
+        sorted,
+        seg.idxA,
+        seg.idxB,
+        channel,
+        axis,
+        loop,
+        durationFrames,
+        span
+      );
+
+      const y0 = channel === "rot" ? aOrig.rotDeg[axis] : (aOrig.pos?.[axis] ?? 0);
+      const y3 = channel === "rot" ? bRotSafe[axis] : (bOrig.pos?.[axis] ?? 0);
+      const sp = splitCubicBezier1D(seg.x0, y0, resolved.outHandle, resolved.inHandle, seg.x3, y3, seg.xSplit);
+
+      const overrideVec = channel === "rot" ? opts?.overrideRotDeg : opts?.overridePos;
+      const hasAxisOverride = overrideVec !== undefined && Math.abs(overrideVec[axis] - sp.y) > 1e-6;
+      const midVal = hasAxisOverride ? overrideVec![axis] : sp.y;
+      if (channel === "rot") midRot[axis] = midVal;
+      else midPos[axis] = midVal;
+
+      const aCustomOut = Boolean(channel === "rot" ? aOrig.rotTangents?.out?.[axis] : aOrig.posTangents?.out?.[axis]);
+      const bCustomIn = Boolean(channel === "rot" ? bOrig.rotTangents?.in?.[axis] : bOrig.posTangents?.in?.[axis]);
+      const isFlatUntouched =
+        !hasAxisOverride &&
+        !aCustomOut &&
+        !bCustomIn &&
+        Math.abs(y3 - y0) <= 1e-12 &&
+        Math.abs(resolved.outHandle.dv) <= 1e-12 &&
+        Math.abs(resolved.inHandle.dv) <= 1e-12;
+      if (isFlatUntouched) {
+        continue;
+      }
+
+      if (!hasAxisOverride && tA.mode === "vector" && tB.mode === "vector" && !aCustomOut && !bCustomIn) {
+        mModes[axis] = "vector";
+        mNeedsTangents = true;
+        continue;
+      }
+
+      channelModified = true;
+
+      // Update outgoing side of A and freeze opposite incoming side if needed so [prev..A] stays unchanged
+      aBuf.outArr[axis] = sp.leftOut;
+      if (visA.showIn && !aBuf.inArr[axis]) {
+        aBuf.inArr[axis] = { ...tA.inHandle };
+      }
+      aBuf.modes[axis] =
+        visA.showIn &&
+        (tA.mode === "aligned" || tA.mode === "auto_clamped") &&
+        aBuf.inArr[axis] !== null &&
+        areSplitHandlesCollinear(aBuf.inArr[axis]!, sp.leftOut)
+          ? "aligned"
+          : "free";
+
+      // Update incoming side of B and freeze opposite outgoing side if needed so [B..next] stays unchanged
+      bBuf.inArr[axis] = sp.rightIn;
+      if (visB.showOut && !bBuf.outArr[axis]) {
+        bBuf.outArr[axis] = { ...tB.outHandle };
+      }
+      bBuf.modes[axis] =
+        visB.showOut &&
+        (tB.mode === "aligned" || tB.mode === "auto_clamped") &&
+        bBuf.outArr[axis] !== null &&
+        areSplitHandlesCollinear(sp.rightIn, bBuf.outArr[axis]!)
+          ? "aligned"
+          : "free";
+
+      if (!hasAxisOverride) {
+        mIn[axis] = sp.midIn;
+        mOut[axis] = sp.midOut;
+        mModes[axis] = sp.isMidTangentCollinear ? "aligned" : "free";
+        mNeedsTangents = true;
+      }
+    }
+
+    const chanKey = channel === "rot" ? "rotTangents" : "posTangents";
+    if (channelModified) {
+      aNext[chanKey] = compactChannelTangents(aBuf.fallbackMode, aBuf.modes, aBuf.inArr, aBuf.outArr);
+      bNext[chanKey] = compactChannelTangents(bBuf.fallbackMode, bBuf.modes, bBuf.inArr, bBuf.outArr);
+    }
+    if (mNeedsTangents) {
+      mChannels[channel] = compactChannelTangents("auto_clamped", mModes, mIn, mOut);
+    }
+  }
+
+  // Keep gimbal-dual B on the same Euler branch if inserting M pushed |B - M| across the 175° unwrap threshold
+  if (
+    Math.max(
+      Math.abs(bRotSafe[0] - bOrig.rotDeg[0]),
+      Math.abs(bRotSafe[1] - bOrig.rotDeg[1]),
+      Math.abs(bRotSafe[2] - bOrig.rotDeg[2])
+    ) > 1e-4
+  ) {
+    const unwrappedFromMid = unwrapRotIfSeamOrGimbalDual(bNext.rotDeg, midRot);
+    if (
+      Math.max(
+        Math.abs(unwrappedFromMid[0] - bRotSafe[0]),
+        Math.abs(unwrappedFromMid[1] - bRotSafe[1]),
+        Math.abs(unwrappedFromMid[2] - bRotSafe[2])
+      ) > 1e-4
+    ) {
+      bNext.rotDeg = [...bRotSafe];
+    }
+  }
+
+  const posNonZero = midPos.some((v) => Math.abs(v) > 1e-9);
+  const mKey: Keyframe = {
+    frame: cleanFrame,
+    ...(posNonZero ? { pos: midPos } : {}),
+    rotDeg: midRot,
+    easing: "Bezier",
+    direction: opts?.explicitDirection ?? seg.owner.direction,
+    ...(opts?.pathMode && opts.pathMode !== "auto" ? { pathMode: opts.pathMode } : {}),
+    ...(opts?.pathMode === "curved" && opts.arcDirection && opts.arcDirection !== "auto"
+      ? { arcDirection: opts.arcDirection }
+      : {}),
+    ...(opts?.pathMode === "curved" && typeof opts.arcAmount === "number"
+      ? { arcAmount: Math.round(opts.arcAmount * 100) / 100 }
+      : {}),
+    ...(mChannels.rot ? { rotTangents: mChannels.rot } : {}),
+    ...(mChannels.pos ? { posTangents: mChannels.pos } : {}),
+  };
+
+  sorted[seg.idxA] = aNext;
+  sorted[seg.idxB] = bNext;
+  sorted.push(mKey);
+  sorted.sort((x, y) => x.frame - y.frame);
+
+  return {
+    didSubdivide: true,
+    track: sorted,
+    insertedFrame: cleanFrame,
+    segmentOwnerEasing: seg.owner.easing,
+    segmentOwnerDirection: seg.owner.direction,
+  };
 }
 
 function sampleBezierSegment(
@@ -3697,6 +4017,25 @@ export function sculptClipTrajectory(
     const list = [...(nextTracks[j] ?? [])];
     const idx = list.findIndex((k) => Math.round(k.frame) === cleanF);
     const prev = idx >= 0 ? list[idx] : undefined;
+
+    if (!prev) {
+      const sortedList = sortKeyframes(list);
+      const seg = findTrackSegmentAtFrame(sortedList, cleanF, baseClip.loop, baseClip.durationFrames);
+      if (seg && usesBezierSegment(sortedList[seg.idxA], sortedList[seg.idxB])) {
+        const sub = subdivideTrackBezierAtFrame(list, cleanF, baseClip.loop, baseClip.durationFrames, {
+          overridePos: val.pos,
+          overrideRotDeg: val.rotDeg,
+        });
+        if (sub.didSubdivide) {
+          if (!insertedFramesByJoint.has(j)) insertedFramesByJoint.set(j, new Set());
+          insertedFramesByJoint.get(j)!.add(cleanF);
+          nextTracks[j] = sub.track;
+          touchedJoints.add(j);
+          return;
+        }
+      }
+    }
+
     const posNonZero = val.pos.some((v) => Math.abs(v) > 1e-4);
     const easing = prev?.easing ?? resolveInsertEasing(j, cleanF);
     const prevRotT = cloneChannelTangents(prev?.rotTangents);
@@ -3738,11 +4077,16 @@ export function sculptClipTrajectory(
     }
   }
 
-  const solvedTarget = solveJointTrajectoryTarget(basePoseAtTarget, joint, worldTarget, { floorLock });
-  solvedTarget[joint] = {
-    ...solvedTarget[joint],
-    rotDeg: unwrapEulerNear(solvedTarget[joint].rotDeg, basePoseAtTarget[joint].rotDeg),
-  };
+  const isZeroDelta = Math.hypot(deltaWorld[0], deltaWorld[1], deltaWorld[2]) <= 1e-6;
+  const solvedTarget = isZeroDelta
+    ? basePoseAtTarget
+    : solveJointTrajectoryTarget(basePoseAtTarget, joint, worldTarget, { floorLock });
+  if (!isZeroDelta) {
+    solvedTarget[joint] = {
+      ...solvedTarget[joint],
+      rotDeg: unwrapEulerNear(solvedTarget[joint].rotDeg, basePoseAtTarget[joint].rotDeg),
+    };
+  }
   upsertJointVal(joint, cleanFrame, solvedTarget[joint]);
   if (joint === "Torso" && floorLock) {
     upsertJointVal("Left Leg", cleanFrame, solvedTarget["Left Leg"]);
