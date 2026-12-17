@@ -263,14 +263,15 @@ export function resolveKeyframeTangentHandles(
   const defaultSlope = hasPrev && hasNext ? computeAutoClampedSlope(-dtPrev, vPrev, 0, vCur, dtNext, vNext) : 0;
   let inH: BezierHandle2D;
   if (customIn) {
-    inH = { dt: Math.min(-0.01, customIn.dt), dv: customIn.dv };
+    // Preserve sub-0.01 temporal handles produced by De Casteljau splits while keeping strict sign
+    inH = { dt: Math.min(-1e-4, customIn.dt), dv: customIn.dv };
   } else {
     inH = { dt: -dtPrev / 3, dv: defaultSlope * (-dtPrev / 3) };
   }
 
   let outH: BezierHandle2D;
   if (customOut) {
-    outH = { dt: Math.max(0.01, customOut.dt), dv: customOut.dv };
+    outH = { dt: Math.max(1e-4, customOut.dt), dv: customOut.dv };
   } else {
     outH = { dt: dtNext / 3, dv: defaultSlope * (dtNext / 3) };
   }
